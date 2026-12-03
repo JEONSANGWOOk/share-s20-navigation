@@ -1,0 +1,11 @@
+.pixi/
+.ros-config/
+.tools/
+.vendor/
+__pycache__/
+*.log
+drive_settings.json
+drive_settings.tmp
+/S20_navigation.usdc
+/S20_navigation_full.usdc
+/scan.usd

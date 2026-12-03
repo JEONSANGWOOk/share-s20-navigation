@@ -1,0 +1,11 @@
+<root BTCPP_format="4" main_tree_to_execute="NarrowNavigation">
+  <BehaviorTree ID="NarrowNavigation">
+    <RecoveryNode number_of_retries="1">
+      <Sequence>
+        <ComputePathToPose goal="{goal}" path="{path}" planner_id="Narrow" error_code_id="{compute_path_error_code}"/>
+        <FollowPath path="{path}" controller_id="NarrowTrack" goal_checker_id="general_goal_checker" progress_checker_id="progress_checker" error_code_id="{follow_path_error_code}"/>
+      </Sequence>
+      <Wait wait_duration="1.0"/>
+    </RecoveryNode>
+  </BehaviorTree>
+</root>

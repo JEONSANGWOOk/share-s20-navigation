@@ -1,0 +1,14 @@
+[workspace]
+name = "s20-moma-slam"
+channels = ["https://prefix.dev/robostack-jazzy", "conda-forge"]
+platforms = ["win-64"]
+
+[dependencies]
+python = "3.12.*"
+ros-jazzy-ros-base = "*"
+ros-jazzy-navigation2 = "*"
+ros-jazzy-nav2-bringup = "*"
+ros-jazzy-slam-toolbox = "*"
+ros-jazzy-rmw-zenoh-cpp = "*"
+pyyaml = "*"
+numpy = "*"

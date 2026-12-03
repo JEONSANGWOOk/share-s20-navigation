@@ -1,0 +1,202 @@
+"""Start the project-local SLAM Toolbox and Navigation2 stack."""
+from pathlib import Path
+import sys
+import xml.etree.ElementTree as ET
+
+import yaml
+from drive_settings import MAX_FORWARD_SPEED
+from ament_index_python.packages import get_package_share_directory
+from launch import LaunchDescription, LaunchService
+from launch.actions import ExecuteProcess, IncludeLaunchDescription, SetEnvironmentVariable, TimerAction
+from launch.launch_description_sources import PythonLaunchDescriptionSource
+from launch_ros.actions import Node
+
+ROOT = Path(__file__).parent
+NAV = Path(get_package_share_directory("nav2_bringup"))
+SLAM = Path(get_package_share_directory("slam_toolbox"))
+
+def materialize():
+    config = yaml.safe_load((NAV / "params/nav2_params.yaml").read_text(encoding="utf8"))
+    footprint = "[[0.52,0.35],[0.52,-0.35],[-0.52,-0.35],[-0.52,0.35]]"
+    for costmap in ("local_costmap", "global_costmap"):
+        params = config[costmap][costmap]["ros__parameters"]
+        params.pop("robot_radius", None)
+        params["footprint"] = footprint
+        params["track_unknown_space"] = costmap == "global_costmap"
+        if costmap == "local_costmap":
+            params["width"] = params["height"] = 6
+        if "static_layer" not in params["plugins"]:
+            params["plugins"].insert(0, "static_layer")
+        params["static_layer"].update({
+            "plugin": "nav2_costmap_2d::StaticLayer",
+            "map_topic": "/s20/nav_map",
+            "map_subscribe_transient_local": True,
+            "subscribe_to_updates": False,
+        })
+        for layer in ("obstacle_layer", "voxel_layer"):
+            scan = params.get(layer, {}).get("scan", {})
+            if scan.get("clearing"):
+                scan["inf_is_valid"] = True
+    planner = config["planner_server"]["ros__parameters"]
+    for name in planner["planner_plugins"]:
+        planner[name]["allow_unknown"] = False
+    planner["planner_plugins"].append("Narrow")
+    planner["Narrow"] = {
+        "plugin": "nav2_smac_planner::SmacPlannerHybrid",
+        "motion_model_for_search": "REEDS_SHEPP",
+        "angle_quantization_bins": 32,
+        "minimum_turning_radius": .23,
+        "lookup_table_size": 3.,
+        "allow_unknown": False,
+        "tolerance": .15,
+        "max_planning_time": 4.,
+        "max_iterations": 700000,
+        "reverse_penalty": 1.7,
+        "change_penalty": .12,
+        "cost_penalty": 1.3,
+        "smooth_path": False,
+    }
+    planner["planner_plugins"].append("DoorApproach")
+    planner["DoorApproach"] = dict(planner["Narrow"], tolerance=.025)
+    planner["planner_plugins"].append("ForwardNarrow")
+    planner["ForwardNarrow"] = dict(planner["Narrow"], motion_model_for_search="DUBIN")
+    controller = config["controller_server"]["ros__parameters"]
+    controller["enable_stamped_cmd_vel"] = False
+    controller["controller_plugins"].append("NarrowTrack")
+    controller["NarrowTrack"] = {
+        "plugin": "nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController",
+        "desired_linear_vel": .12,
+        "lookahead_dist": .14,
+        "min_lookahead_dist": .10,
+        "max_lookahead_dist": .4,
+        "use_velocity_scaled_lookahead_dist": False,
+        "use_rotate_to_heading": False,
+        "allow_reversing": True,
+        "use_collision_detection": True,
+        "max_allowed_time_to_collision_up_to_carrot": .8,
+        "use_cost_regulated_linear_velocity_scaling": False,
+        "regulated_linear_scaling_min_speed": .055,
+        "min_approach_linear_velocity": .035,
+        "transform_tolerance": .2,
+    }
+    controller["controller_plugins"].append("DoorAlign")
+    controller["DoorAlign"] = dict(controller["NarrowTrack"], lookahead_dist=.09,
+                                   min_lookahead_dist=.07, desired_linear_vel=.08)
+    controller["controller_plugins"].append("ForwardNarrow")
+    controller["ForwardNarrow"] = dict(controller["NarrowTrack"], allow_reversing=False)
+    controller["goal_checker_plugins"].append("door_goal_checker")
+    controller["door_goal_checker"] = {
+        "plugin": "nav2_controller::SimpleGoalChecker",
+        "stateful": False,
+        "xy_goal_tolerance": .035,
+        "yaw_goal_tolerance": 3.141592653589793,
+    }
+    controller["goal_checker_plugins"].insert(0, "position_goal_checker")
+    controller["position_goal_checker"] = {
+        "plugin": "nav2_controller::PositionGoalChecker",
+        "xy_goal_tolerance": .25,
+    }
+    controller["progress_checker"].update({
+        "plugin": "nav2_controller::PoseProgressChecker",
+        "required_movement_radius": .12,
+        "required_movement_angle": .12,
+        "movement_time_allowance": 24.,
+    })
+    controller["progress_checker_plugins"].append("waypoint_progress")
+    controller["waypoint_progress"] = dict(controller["progress_checker"], movement_time_allowance=10.)
+    follow = controller["FollowPath"]
+    for key, value in dict(vx_max=MAX_FORWARD_SPEED, vx_min=0., wz_max=.75, ax_max=.65, ax_min=-.65).items():
+        if key in follow:
+            follow[key] = value
+    follow.update({"wz_std": .18, "az_max": 1.2})
+    follow.update({
+        "primary_controller": follow["plugin"],
+        "plugin": "nav2_rotation_shim_controller::RotationShimController",
+        "angular_dist_threshold": .70,
+        "angular_disengage_threshold": .20,
+        "forward_sampling_distance": .35,
+        "rotate_to_heading_angular_vel": .48,
+        "max_angular_accel": .9,
+        "rotate_to_heading_once": True,
+    })
+    follow["PathAlignCritic"]["cost_weight"] = 17.
+    follow["PathAngleCritic"]["cost_weight"] = 3.5
+    collision = config["collision_monitor"]["ros__parameters"]
+    collision["base_frame_id"] = "base_link"
+    collision["enable_stamped_cmd_vel"] = False
+    for name in ("behavior_server", "velocity_smoother"):
+        config[name]["ros__parameters"]["enable_stamped_cmd_vel"] = False
+    config["behavior_server"]["ros__parameters"].update(
+        {"min_rotational_vel": .10, "max_rotational_vel": .45, "simulate_ahead_time": .65}
+    )
+    velocity = config["velocity_smoother"]["ros__parameters"]
+    velocity["max_velocity"] = [MAX_FORWARD_SPEED, 0., 1.]
+    velocity["min_velocity"] = [-.15, 0., -1.]
+    velocity["deadband_velocity"][2] = .025
+    velocity["max_accel"][2] = 1.8
+    velocity["max_decel"][2] = -1.8
+    mapper = yaml.safe_load((SLAM / "config/mapper_params_online_async.yaml").read_text(encoding="utf8"))
+    mapper["slam_toolbox"]["ros__parameters"].update({
+        "base_frame": "base_link",
+        "scan_topic": "/scan",
+        "resolution": .05,
+        "map_update_interval": 1.0,
+        "minimum_time_interval": .15,
+        "minimum_travel_distance": .12,
+        "minimum_travel_heading": .1,
+        "max_laser_range": 7.0,
+        "use_sim_time": False,
+    })
+    build = ROOT / ".ros-config"
+    build.mkdir(exist_ok=True)
+    nav_path, slam_path = build / "nav.yaml", build / "slam.yaml"
+    bt_dir = Path(get_package_share_directory("nav2_bt_navigator")) / "behavior_trees"
+    bt = ET.parse(bt_dir / "navigate_to_pose_w_replanning_and_recovery.xml")
+    behavior = bt.find("./BehaviorTree")
+    recovery = behavior.find("./RecoveryNode")
+    pipeline = recovery.find("./PipelineSequence")
+    follow_recovery = pipeline.find("./RecoveryNode[@name='FollowPath']")
+    follow_path = follow_recovery.find("./FollowPath")
+    pipeline.remove(follow_recovery)
+    pipeline.append(follow_path)
+    behavior.remove(recovery)
+    behavior.append(pipeline)
+    follow_path.set("progress_checker_id", "waypoint_progress")
+    follow_path.set("goal_checker_id", "general_goal_checker")
+    bt.write(build / "navigate_with_heading.xml", encoding="utf-8")
+    position_tree = build / "navigate_to_position.xml"
+    follow_path.set("goal_checker_id", "position_goal_checker")
+    bt.write(position_tree, encoding="utf-8")
+    config["bt_navigator"]["ros__parameters"]["default_nav_to_pose_bt_xml"] = position_tree.as_posix()
+    nav_path.write_text(yaml.safe_dump(config), encoding="utf8")
+    slam_path.write_text(yaml.safe_dump(mapper), encoding="utf8")
+    return nav_path, slam_path
+
+def main():
+    nav_path, slam_path = materialize()
+    launch = LaunchService()
+    nodes = [
+        ExecuteProcess(cmd=[sys.executable, str(ROOT / "ros_navigation.py")], output="screen"),
+        IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(str(SLAM / "launch/online_async_launch.py")),
+            launch_arguments={"slam_params_file": str(slam_path), "use_sim_time": "false",
+                              "autostart": "true"}.items(),
+        ),
+        IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(str(NAV / "launch/navigation_launch.py")),
+            launch_arguments={"params_file": str(nav_path), "use_sim_time": "false",
+                              "autostart": "true", "use_composition": "False"}.items(),
+        ),
+    ]
+    launch.include_launch_description(LaunchDescription([
+        SetEnvironmentVariable("ROS_DOMAIN_ID", "37"),
+        SetEnvironmentVariable("RMW_IMPLEMENTATION", "rmw_zenoh_cpp"),
+        SetEnvironmentVariable("ZENOH_CONFIG_OVERRIDE", "connect/endpoints=[\"tcp/127.0.0.1:17447\"]"),
+        Node(package="rmw_zenoh_cpp", executable="rmw_zenohd", output="screen",
+             additional_env={"ZENOH_CONFIG_OVERRIDE": "listen/endpoints=[\"tcp/127.0.0.1:17447\"]"}),
+        TimerAction(period=2., actions=nodes),
+    ]))
+    return launch.run()
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,2 @@
+/S20_navigation_follow.usdc filter=lfs diff=lfs merge=lfs -text
+/S20_epoch20_gaussians.usdc filter=lfs diff=lfs merge=lfs -text
