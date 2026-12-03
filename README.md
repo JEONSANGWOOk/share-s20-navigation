@@ -4,6 +4,8 @@ SHARE S20 가우시안 스플래팅 장면에서 MoMa를 주행시키는 Isaac S
 
 ## 실행
 
+새 PC는 [Windows 설치 가이드](INSTALL-WINDOWS.md)의 설치 파일 목록과 [환경 구성 스크립트](Setup-S20-Windows.ps1)부터 시작하세요.
+
 Windows에 Git LFS, Isaac Sim 6.2.0, Python, Pixi가 필요합니다. Isaac Sim 설치 경로가 다르면 PowerShell에서 `$env:ISAAC_DIR`을 설치 폴더로 지정하세요. 기본값은 `D:\isaac-sim-standalone-6.2.0-windows-x86_64`입니다. Pixi는 PATH에 등록하거나 프로젝트의 `.tools\pixi\pixi.exe`에 둘 수 있습니다.
 
 ```powershell
