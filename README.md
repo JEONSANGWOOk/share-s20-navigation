@@ -2,7 +2,7 @@
 
 SHARE S20 가우시안 스플래팅 장면에서 MoMa를 주행시키는 Isaac Sim 프로젝트입니다. Windows의 ROS 2 Jazzy, SLAM Toolbox, Nav2와 연결합니다.
 
-[주행 개발 보고서 PowerPoint](docs/S20-Navigation-Development-Report.pptx)에서 시스템 구성, 알고리즘 다이어그램, RViz·Isaac Sim 예제 화면과 주행 시험 결과를 볼 수 있습니다.
+[주행 개발 보고서 PowerPoint](docs/S20-Navigation-Development-Report.pptx)에서 SHARE S20 스캔과 가우시안 자산 변환, Isaac Sim과 ROS 2 연동, SLAM·Nav2 주행 흐름, 예제 화면과 시험 결과를 볼 수 있습니다.
 
 ## 실행
 
