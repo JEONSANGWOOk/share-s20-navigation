@@ -1,0 +1,91 @@
+<?xml version='1.0' encoding='utf-8'?>
+<robot name="seer_sba400eu_fr5_stowed">
+  <link name="base_link">
+    <visual name="visual_00d9f0">
+      <geometry>
+        <mesh filename="package://s20_moma_description/meshes/moma_00d9f0.stl" />
+      </geometry>
+      <material name="color_00d9f0">
+        <color rgba="0.000000 0.850980 0.941176 1" />
+      </material>
+    </visual>
+    <visual name="visual_04299e">
+      <geometry>
+        <mesh filename="package://s20_moma_description/meshes/moma_04299e.stl" />
+      </geometry>
+      <material name="color_04299e">
+        <color rgba="0.015686 0.160784 0.619608 1" />
+      </material>
+    </visual>
+    <visual name="visual_0f1213">
+      <geometry>
+        <mesh filename="package://s20_moma_description/meshes/moma_0f1213.stl" />
+      </geometry>
+      <material name="color_0f1213">
+        <color rgba="0.058824 0.070588 0.074510 1" />
+      </material>
+    </visual>
+    <visual name="visual_2e3845">
+      <geometry>
+        <mesh filename="package://s20_moma_description/meshes/moma_2e3845.stl" />
+      </geometry>
+      <material name="color_2e3845">
+        <color rgba="0.180392 0.219608 0.270588 1" />
+      </material>
+    </visual>
+    <visual name="visual_6e757a">
+      <geometry>
+        <mesh filename="package://s20_moma_description/meshes/moma_6e757a.stl" />
+      </geometry>
+      <material name="color_6e757a">
+        <color rgba="0.431373 0.458824 0.478431 1" />
+      </material>
+    </visual>
+    <visual name="visual_e6ebf0">
+      <geometry>
+        <mesh filename="package://s20_moma_description/meshes/moma_e6ebf0.stl" />
+      </geometry>
+      <material name="color_e6ebf0">
+        <color rgba="0.901961 0.921569 0.941176 1" />
+      </material>
+    </visual>
+    <visual name="visual_eb0a0a">
+      <geometry>
+        <mesh filename="package://s20_moma_description/meshes/moma_eb0a0a.stl" />
+      </geometry>
+      <material name="color_eb0a0a">
+        <color rgba="0.921569 0.039216 0.039216 1" />
+      </material>
+    </visual>
+    <visual name="visual_f2c20a">
+      <geometry>
+        <mesh filename="package://s20_moma_description/meshes/moma_f2c20a.stl" />
+      </geometry>
+      <material name="color_f2c20a">
+        <color rgba="0.949020 0.760784 0.039216 1" />
+      </material>
+    </visual>
+    <visual name="visual_f2f7fa">
+      <geometry>
+        <mesh filename="package://s20_moma_description/meshes/moma_f2f7fa.stl" />
+      </geometry>
+      <material name="color_f2f7fa">
+        <color rgba="0.949020 0.968627 0.980392 1" />
+      </material>
+    </visual>
+    <visual name="visual_f56612">
+      <geometry>
+        <mesh filename="package://s20_moma_description/meshes/moma_f56612.stl" />
+      </geometry>
+      <material name="color_f56612">
+        <color rgba="0.960784 0.400000 0.070588 1" />
+      </material>
+    </visual>
+  </link>
+  <link name="laser" />
+  <joint name="laser_mount" type="fixed">
+    <parent link="base_link" />
+    <child link="laser" />
+    <origin xyz="0 0 0.35" rpy="0 0 0" />
+  </joint>
+</robot>

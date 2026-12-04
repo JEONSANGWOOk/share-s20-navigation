@@ -393,6 +393,7 @@ environments:
       - conda: https://prefix.dev/robostack-jazzy/win-64/ros-jazzy-navigation2-1.3.13-h9490d1a_25.conda
       - conda: https://prefix.dev/robostack-jazzy/win-64/ros-jazzy-rmw-zenoh-cpp-0.2.11-h9490d1a_25.conda
       - conda: https://prefix.dev/robostack-jazzy/win-64/ros-jazzy-ros-base-0.11.0-h9490d1a_25.conda
+      - conda: https://prefix.dev/robostack-jazzy/win-64/ros-jazzy-rviz2-14.1.24-h9490d1a_25.conda
       - conda: https://prefix.dev/robostack-jazzy/win-64/ros-jazzy-slam-toolbox-2.8.5-h9490d1a_25.conda
       - conda: https://prefix.dev/robostack-jazzy/win-64/ros2-action-msgs-2.0.4-np2py312hdd89193_25.conda
       - conda: https://prefix.dev/robostack-jazzy/win-64/ros2-actionlib-msgs-5.3.8-np2py312hdd89193_25.conda
@@ -675,6 +676,7 @@ environments:
       - conda: https://prefix.dev/robostack-jazzy/win-64/ros2-rviz-default-plugins-14.1.24-np2py312h908b3ae_25.conda
       - conda: https://prefix.dev/robostack-jazzy/win-64/ros2-rviz-ogre-vendor-14.1.24-np2py312h82586aa_25.conda
       - conda: https://prefix.dev/robostack-jazzy/win-64/ros2-rviz-rendering-14.1.24-np2py312h55ee51b_25.conda
+      - conda: https://prefix.dev/robostack-jazzy/win-64/ros2-rviz2-14.1.24-np2py312h908b3ae_25.conda
       - conda: https://prefix.dev/robostack-jazzy/win-64/ros2-sdformat-urdf-1.0.2-np2py312hdd89193_25.conda
       - conda: https://prefix.dev/robostack-jazzy/win-64/ros2-sdformat-vendor-0.0.14-np2py312h99a3f14_25.conda
       - conda: https://prefix.dev/robostack-jazzy/win-64/ros2-sensor-msgs-5.3.8-np2py312hdd89193_25.conda
@@ -6787,6 +6789,14 @@ packages:
   run_exports: {}
   size: 2002
   timestamp: 1791503505708
+- conda: https://prefix.dev/robostack-jazzy/win-64/ros-jazzy-rviz2-14.1.24-h9490d1a_25.conda
+  sha256: aaefc7507bc5c3e22ed80ead4aa736cea7147450f596246a60bc1120eeafc0fd
+  md5: 7629d8af234d17e31f2e302ab6c3052f
+  depends:
+  - ros2-rviz2 ==14.1.24
+  run_exports: {}
+  size: 1994
+  timestamp: 1791486365789
 - conda: https://prefix.dev/robostack-jazzy/win-64/ros-jazzy-slam-toolbox-2.8.5-h9490d1a_25.conda
   sha256: e433fcb9e6b4efb2116d8322e7cf71b293efcbb8301d8a2b85d22c616b537e51
   md5: 1808b6f08aa1359d8a65b5213832f37b
@@ -13474,6 +13484,27 @@ packages:
   run_exports: {}
   size: 900198
   timestamp: 1791441181514
+- conda: https://prefix.dev/robostack-jazzy/win-64/ros2-rviz2-14.1.24-np2py312h908b3ae_25.conda
+  sha256: b93be271a4c57a395b102ffd47a322f5f2977583a56c11506bf69bddc3bd8e37
+  md5: 663c23e4f4401fffab336b8a255053c6
+  depends:
+  - python
+  - ros2-distro-mutex 0.19.* jazzy_*
+  - ros2-ros-workspace
+  - ros2-rviz-common
+  - ros2-rviz-default-plugins
+  - ros2-rviz-ogre-vendor
+  - vc >=14.3,<15
+  - vc14_runtime >=14.44.35208
+  - ucrt >=10.0.20348.0
+  - ros2-distro-mutex >=0.19.0,<0.20.0a0
+  - qt-main >=5.15.15,<5.16.0a0
+  - python_abi 3.12.* *_cp312
+  - numpy >=1.25,<3
+  license: BSD-3-Clause
+  run_exports: {}
+  size: 82693959
+  timestamp: 1791482274365
 - conda: https://prefix.dev/robostack-jazzy/win-64/ros2-sdformat-urdf-1.0.2-np2py312hdd89193_25.conda
   sha256: 7e185db00ce508c51c71795cecc8373e7a25586d116f119b0e186605f73dc25c
   md5: 98b61e1fe3d611bddb74cbce69c9ca9c

@@ -1,0 +1,15 @@
+{
+  "ros_domain_id": 38,
+  "rmw_implementation": "rmw_fastrtps_cpp",
+  "scan_topic": "/moma/scan",
+  "odom_topic": "/moma/odom",
+  "base_frame": "base_link",
+  "odom_frame": "odom",
+  "command_topic": "",
+  "command_type": "Twist",
+  "urdf_file": "moma_description/moma.urdf",
+  "length_m": 1.04,
+  "width_m": 0.70,
+  "max_linear_mps": 0.10,
+  "max_angular_radps": 0.25
+}

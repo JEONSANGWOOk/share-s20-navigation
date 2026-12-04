@@ -4,7 +4,7 @@ import sys
 import xml.etree.ElementTree as ET
 
 import yaml
-from drive_settings import MAX_FORWARD_SPEED
+from drive_settings import CORRIDOR_INFLATION, MAX_FORWARD_SPEED
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription, LaunchService
 from launch.actions import ExecuteProcess, IncludeLaunchDescription, SetEnvironmentVariable, TimerAction
@@ -15,7 +15,7 @@ ROOT = Path(__file__).parent
 NAV = Path(get_package_share_directory("nav2_bringup"))
 SLAM = Path(get_package_share_directory("slam_toolbox"))
 
-def materialize():
+def materialize(hardware=None):
     config = yaml.safe_load((NAV / "params/nav2_params.yaml").read_text(encoding="utf8"))
     footprint = "[[0.52,0.35],[0.52,-0.35],[-0.52,-0.35],[-0.52,0.35]]"
     for costmap in ("local_costmap", "global_costmap"):
@@ -25,6 +25,12 @@ def materialize():
         params["track_unknown_space"] = costmap == "global_costmap"
         if costmap == "local_costmap":
             params["width"] = params["height"] = 6
+            if hardware is None:
+                params["resolution"] = .025
+        if hardware is None and costmap == "global_costmap":
+            params["inflation_layer"].update({
+                key.rsplit(".", 1)[-1]: value for key, value in CORRIDOR_INFLATION.items()
+            })
         if "static_layer" not in params["plugins"]:
             params["plugins"].insert(0, "static_layer")
         params["static_layer"].update({
@@ -60,6 +66,10 @@ def materialize():
     planner["DoorApproach"] = dict(planner["Narrow"], tolerance=.025)
     planner["planner_plugins"].append("ForwardNarrow")
     planner["ForwardNarrow"] = dict(planner["Narrow"], motion_model_for_search="DUBIN")
+    if hardware is None:
+        planner["planner_plugins"].append("RvizClearance")
+        planner["RvizClearance"] = dict(planner["ForwardNarrow"], minimum_turning_radius=.55,
+                                        cost_penalty=4.5, max_planning_time=5.)
     controller = config["controller_server"]["ros__parameters"]
     controller["enable_stamped_cmd_vel"] = False
     controller["controller_plugins"].append("NarrowTrack")
@@ -84,6 +94,13 @@ def materialize():
                                    min_lookahead_dist=.07, desired_linear_vel=.08)
     controller["controller_plugins"].append("ForwardNarrow")
     controller["ForwardNarrow"] = dict(controller["NarrowTrack"], allow_reversing=False)
+    if hardware is None:
+        controller["controller_plugins"].append("RoundedWaypoint")
+        controller["RoundedWaypoint"] = dict(
+            controller["ForwardNarrow"], desired_linear_vel=.50, lookahead_dist=.32,
+            use_rotate_to_heading=True, rotate_to_heading_angular_vel=.35,
+            max_angular_accel=.85, min_approach_linear_velocity=.08,
+        )
     controller["goal_checker_plugins"].append("door_goal_checker")
     controller["door_goal_checker"] = {
         "plugin": "nav2_controller::SimpleGoalChecker",
@@ -105,7 +122,7 @@ def materialize():
     controller["progress_checker_plugins"].append("waypoint_progress")
     controller["waypoint_progress"] = dict(controller["progress_checker"], movement_time_allowance=10.)
     follow = controller["FollowPath"]
-    for key, value in dict(vx_max=MAX_FORWARD_SPEED, vx_min=0., wz_max=.75, ax_max=.65, ax_min=-.65).items():
+    for key, value in dict(vx_max=MAX_FORWARD_SPEED, vx_min=0., wz_max=.75, ax_max=.85, ax_min=-.85).items():
         if key in follow:
             follow[key] = value
     follow.update({"wz_std": .18, "az_max": 1.2})
@@ -121,6 +138,13 @@ def materialize():
     })
     follow["PathAlignCritic"]["cost_weight"] = 17.
     follow["PathAngleCritic"]["cost_weight"] = 3.5
+    follow["GoalCritic"]["threshold_to_consider"] = .75
+    follow["PathFollowCritic"]["threshold_to_consider"] = .75
+    if hardware is None:
+        follow.update({"wz_std": .14, "az_max": .95, "vx_std": .25})
+        follow["PathFollowCritic"].update({"cost_weight": 9., "offset_from_furthest": 9})
+        follow["CostCritic"].update({"consider_footprint": True, "cost_weight": 3.2})
+        planner["GridBased"]["use_astar"] = True
     collision = config["collision_monitor"]["ros__parameters"]
     collision["base_frame_id"] = "base_link"
     collision["enable_stamped_cmd_vel"] = False
@@ -133,12 +157,14 @@ def materialize():
     velocity["max_velocity"] = [MAX_FORWARD_SPEED, 0., 1.]
     velocity["min_velocity"] = [-.15, 0., -1.]
     velocity["deadband_velocity"][2] = .025
-    velocity["max_accel"][2] = 1.8
-    velocity["max_decel"][2] = -1.8
+    velocity["max_accel"][0] = .85
+    velocity["max_decel"][0] = -.85
+    velocity["max_accel"][2] = 1.2 if hardware is None else 1.8
+    velocity["max_decel"][2] = -velocity["max_accel"][2]
     mapper = yaml.safe_load((SLAM / "config/mapper_params_online_async.yaml").read_text(encoding="utf8"))
     mapper["slam_toolbox"]["ros__parameters"].update({
         "base_frame": "base_link",
-        "scan_topic": "/scan",
+        "scan_topic": "/s20/slam_scan",
         "resolution": .05,
         "map_update_interval": 1.0,
         "minimum_time_interval": .15,
@@ -148,13 +174,59 @@ def materialize():
         "use_sim_time": False,
     })
     build = ROOT / ".ros-config"
-    build.mkdir(exist_ok=True)
+    if hardware is not None:
+        from moma_hardware import INPUT_COMMAND
+
+        build /= "hardware"
+        base, odom = hardware["base_frame"], hardware["odom_frame"]
+        for costmap in ("local_costmap", "global_costmap"):
+            params = config[costmap][costmap]["ros__parameters"]
+            params["robot_base_frame"] = base
+            params["static_layer"]["map_topic"] = "/map"
+        config["local_costmap"]["local_costmap"]["ros__parameters"]["global_frame"] = odom
+        for node in ("bt_navigator", "behavior_server", "docking_server"):
+            params = config[node]["ros__parameters"]
+            params["robot_base_frame"] = base
+            if "local_frame" in params:
+                params["local_frame"] = odom
+        collision["base_frame_id"] = base
+        collision["odom_frame_id"] = odom
+        collision["cmd_vel_out_topic"] = INPUT_COMMAND
+        mapper["slam_toolbox"]["ros__parameters"].update({
+            "base_frame": base, "odom_frame": odom, "scan_topic": "/scan",
+        })
+        footprint = [[hardware["length_m"] * x / 2, hardware["width_m"] * y / 2]
+                     for x, y in ((1, 1), (1, -1), (-1, -1), (-1, 1))]
+        for costmap in ("local_costmap", "global_costmap"):
+            config[costmap][costmap]["ros__parameters"]["footprint"] = str(footprint)
+        follow["vx_max"] = hardware["max_linear_mps"]
+        follow["wz_max"] = hardware["max_angular_radps"]
+        follow["rotate_to_heading_angular_vel"] = hardware["max_angular_radps"]
+        velocity["max_velocity"] = [hardware["max_linear_mps"], 0., hardware["max_angular_radps"]]
+        velocity["min_velocity"] = [0., 0., -hardware["max_angular_radps"]]
+    build.mkdir(parents=True, exist_ok=True)
     nav_path, slam_path = build / "nav.yaml", build / "slam.yaml"
     bt_dir = Path(get_package_share_directory("nav2_bt_navigator")) / "behavior_trees"
     bt = ET.parse(bt_dir / "navigate_to_pose_w_replanning_and_recovery.xml")
     behavior = bt.find("./BehaviorTree")
     recovery = behavior.find("./RecoveryNode")
     pipeline = recovery.find("./PipelineSequence")
+    if hardware is None:
+        rate = pipeline.find("./RateController")
+        rate.set("hz", "0.5")
+        planning = rate.find("./RecoveryNode")
+        plan = planning.find("./ComputePathToPose")
+        plan.set("path", "{raw_path}")
+        planning.remove(plan)
+        sequence = ET.Element("Sequence", name="PlanAndSmooth")
+        planning.insert(0, sequence)
+        sequence.append(plan)
+        smooth_or_raw = ET.SubElement(sequence, "Fallback")
+        ET.SubElement(smooth_or_raw, "SmoothPath", unsmoothed_path="{raw_path}",
+                      smoothed_path="{path}", smoother_id="simple_smoother",
+                      max_smoothing_duration="0.2", server_timeout="200",
+                      check_for_collisions="true", error_code_id="{smoothing_error_code}")
+        ET.SubElement(smooth_or_raw, "SetBlackboard", output_key="path", value="{raw_path}")
     follow_recovery = pipeline.find("./RecoveryNode[@name='FollowPath']")
     follow_path = follow_recovery.find("./FollowPath")
     pipeline.remove(follow_recovery)
@@ -185,7 +257,7 @@ def main():
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(str(NAV / "launch/navigation_launch.py")),
             launch_arguments={"params_file": str(nav_path), "use_sim_time": "false",
-                              "autostart": "true", "use_composition": "False"}.items(),
+                              "autostart": "false", "use_composition": "False"}.items(),
         ),
     ]
     launch.include_launch_description(LaunchDescription([

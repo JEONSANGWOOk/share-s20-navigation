@@ -1,0 +1,10 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>s20_moma_description</name>
+  <version>0.1.0</version>
+  <description>MoMa visualization model exported from the SHARE S20 Isaac Sim scene.</description>
+  <maintainer email="JEONSANGWOOk@users.noreply.github.com">JEONSANGWOOk</maintainer>
+  <license>NOASSERTION</license>
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <export><build_type>ament_cmake</build_type></export>
+</package>

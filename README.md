@@ -18,12 +18,25 @@ git lfs pull
 
 첫 실행 시 Pixi가 잠금 파일에 지정된 ROS 2 패키지를 설치합니다. `Start-S20-Navigation.bat`은 Isaac Sim에서 로컬 경로 계획을 실행하는 시작 파일입니다.
 
+ROS 2 Jazzy, Nav2, SLAM Toolbox, Zenoh, RViz2는 프로젝트의 Pixi 환경에 설치됩니다. 기존 설치를 업데이트하려면 `git pull`과 `git lfs pull`을 실행한 뒤 시뮬레이터와 RViz2를 다시 시작하세요. [최종 주행 알고리즘과 시험 방법](NAVIGATION.md)
+
 ## 조작
+
+로봇별 센서와 구동 인터페이스를 GUI에서 설정하려면 [공통 로봇 연결 및 운영](ROBOT-CONNECTION.md)을 참고하세요.
+
+시뮬레이션 실행 후 `Start-S20-RViz2.bat`를 실행하면 주행 지도, LiDAR 반사점, 로봇 위치·방향, Nav2 계획 경로를 RViz2에서 볼 수 있습니다. RViz2는 Pixi 환경에 함께 설치됩니다.
+
+- **2D Pose Estimate**는 시뮬레이터의 시작 위치·방향을 지정하고 SLAM을 다시 시작합니다.
+- **2D Goal Pose**는 기존 웨이포인트를 하나의 목표 위치·방향으로 바꾸고 주행을 시작합니다. 지도에서 클릭한 위치에 도착한 뒤 드래그 방향으로 제자리에서 회전합니다.
+- **Active drive path**는 Isaac Sim과 같은 주행 경로(`/s20/active_path`)를 표시합니다. 이전 RViz 설정을 열어 둔 경우 [S20-Navigation.rviz](S20-Navigation.rviz)를 다시 여세요.
+- **Publish Point**는 클릭 좌표를 `/clicked_point`에 발행합니다.
+- **Displays**에서 원본 SLAM 지도, 코스트맵, 차체 외곽, TF, 로컬 경로, 격자를 선택할 수 있습니다. **Views**의 **3D orbit**은 로봇 기준으로 보는 뷰입니다.
 
 - **S20 Navigation**은 **Render Settings** 옆 탭에 있습니다. 2D 맵에서 휠로 확대·축소하고 우클릭이나 휠 클릭으로 드래그합니다.
 - 맵을 클릭해 웨이포인트를 추가하면 3D 공간에 같은 번호의 핀이 표시됩니다. **Heading**은 도착 방향을 지정합니다.
 - **Door**는 검증된 문의 입구와 출구를 자동으로 지정하고 **Pick door**는 다른 문을 직접 지정합니다.
-- **Drive**는 한 번 주행하고 **Repeat test**는 **Round trips**에 설정한 만큼 왕복합니다. **Pause**로 정지합니다.
-- **Add obstacle**, **Remove scanned**로 장애물을 편집합니다. 편집은 현재 세션에 적용됩니다. **View options**의 **LiDAR scan**은 장애물에 닿은 점을 표시합니다.
+- **Drive**는 웨이포인트를 순서대로 주행하고 **Repeat test**는 **Round trips**에 설정한 만큼 왕복합니다. **Pause**로 정지하고 다시 **Drive**를 누르면 남은 웨이포인트부터 이어갑니다. **Drive settings**에서 속도와 도착 허용 오차를 조정합니다.
+- **Set start**로 로봇을 재배치합니다. **Hold to jog**는 버튼을 누르는 동안 전진·후진·회전합니다.
+- **Add obstacle**, **Remove scanned**로 장애물을 편집하고 **Add person**, **Add AGV**로 움직이는 장애물을 추가합니다. 편집은 현재 세션에 적용됩니다. **View options**의 **LiDAR scan**은 장애물에 닿은 점을 표시합니다.
 
 가우시안 장면 USD와 주행 장면 USD는 Git LFS로 관리합니다. 위 Git 명령은 프로젝트 파일과 LFS 자산을 모두 받습니다.

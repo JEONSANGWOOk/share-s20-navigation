@@ -1,0 +1,195 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+  - Class: rviz_common/Views
+    Name: Views
+  - Class: rviz_common/Tool Properties
+    Name: Tool Properties
+  - Class: rviz_common/Selection
+    Name: Selection
+  - Class: nav2_rviz_plugins/Navigation 2
+    Name: Navigation 2
+Visualization Manager:
+  Class: ""
+  Displays:
+    - Class: rviz_default_plugins/Map
+      Name: Navigation map
+      Enabled: true
+      Alpha: 0.85
+      Color Scheme: map
+      Draw Behind: true
+      Topic:
+        Value: /s20/nav_map
+        Reliability Policy: Reliable
+        Durability Policy: Transient Local
+      Value: true
+    - Class: rviz_default_plugins/Map
+      Name: Raw SLAM map
+      Enabled: false
+      Draw Behind: true
+      Topic:
+        Value: /map
+        Reliability Policy: Reliable
+        Durability Policy: Transient Local
+      Value: false
+    - Class: rviz_default_plugins/LaserScan
+      Name: LiDAR hits
+      Enabled: true
+      Topic:
+        Value: /scan
+        Reliability Policy: Best Effort
+        Durability Policy: Volatile
+      Style: Points
+      Size (Pixels): 4
+      Color Transformer: FlatColor
+      Color: 255; 195; 20
+      Decay Time: 0
+      Value: true
+    - Class: rviz_default_plugins/Odometry
+      Name: MoMa pose and heading
+      Enabled: true
+      Keep: 1
+      Position Tolerance: 0.001
+      Angle Tolerance: 0.001
+      Shape: Arrow
+      Color: 40; 205; 255
+      Alpha: 1
+      Shaft Length: 0.55
+      Shaft Radius: 0.035
+      Head Length: 0.22
+      Head Radius: 0.09
+      Topic:
+        Value: /odom
+        Reliability Policy: Reliable
+        Durability Policy: Volatile
+      Value: true
+    - Class: rviz_default_plugins/RobotModel
+      Name: MoMa model
+      Enabled: true
+      Alpha: 1
+      Visual Enabled: true
+      Collision Enabled: false
+      Description Source: Topic
+      Description Topic:
+        Value: /s20/robot_description
+        Reliability Policy: Reliable
+        Durability Policy: Transient Local
+      Value: true
+    - Class: rviz_default_plugins/Path
+      Name: Active drive path
+      Enabled: true
+      Color: 20; 220; 155
+      Alpha: 1
+      Line Style: Billboards
+      Line Width: 0.045
+      Buffer Length: 1
+      Topic:
+        Value: /s20/active_path
+        Reliability Policy: Reliable
+        Durability Policy: Transient Local
+      Value: true
+    - Class: rviz_default_plugins/Map
+      Name: Global costmap
+      Enabled: false
+      Alpha: 0.35
+      Color Scheme: costmap
+      Topic:
+        Value: /global_costmap/costmap
+        Reliability Policy: Reliable
+        Durability Policy: Transient Local
+      Value: false
+    - Class: rviz_default_plugins/Map
+      Name: Local costmap
+      Enabled: false
+      Alpha: 0.45
+      Color Scheme: costmap
+      Topic:
+        Value: /local_costmap/costmap
+        Reliability Policy: Reliable
+        Durability Policy: Transient Local
+      Value: false
+    - Class: rviz_default_plugins/Polygon
+      Name: Robot footprint
+      Enabled: false
+      Color: 65; 223; 255
+      Topic:
+        Value: /local_costmap/published_footprint
+        Reliability Policy: Reliable
+        Durability Policy: Volatile
+      Value: false
+    - Class: rviz_default_plugins/Path
+      Name: Local controller path
+      Enabled: false
+      Color: 248; 167; 65
+      Line Style: Billboards
+      Line Width: 0.04
+      Topic:
+        Value: /transformed_global_plan
+        Reliability Policy: Reliable
+        Durability Policy: Volatile
+      Value: false
+    - Class: rviz_default_plugins/PointStamped
+      Name: Published point
+      Enabled: true
+      Color: 250; 153; 45
+      Radius: 0.12
+      History Length: 1
+      Topic:
+        Value: /clicked_point
+        Reliability Policy: Reliable
+        Durability Policy: Volatile
+      Value: true
+    - Class: rviz_default_plugins/TF
+      Name: TF frames
+      Enabled: false
+      Show Names: true
+      Show Axes: true
+      Value: false
+    - Class: rviz_default_plugins/Grid
+      Name: Reference grid
+      Enabled: false
+      Cell Size: 1
+      Plane Cell Count: 30
+      Value: false
+  Enabled: true
+  Global Options:
+    Background Color: 27; 31; 39
+    Fixed Frame: map
+    Frame Rate: 30
+  Name: root
+  Tools:
+    - Class: rviz_default_plugins/Interact
+    - Class: rviz_default_plugins/MoveCamera
+    - Class: rviz_default_plugins/Select
+    - Class: rviz_default_plugins/FocusCamera
+    - Class: rviz_default_plugins/Measure
+    - Class: rviz_default_plugins/SetInitialPose
+      Topic:
+        Value: /s20/rviz_initial_pose
+    - Class: rviz_default_plugins/SetGoal
+      Topic:
+        Value: /s20/rviz_goal
+    - Class: rviz_default_plugins/PublishPoint
+      Single click: true
+      Topic:
+        Value: /clicked_point
+  Value: true
+  Views:
+    Current:
+      Class: rviz_default_plugins/TopDownOrtho
+      Name: Top-down
+      Target Frame: <Fixed Frame>
+      Scale: 50
+      X: 5
+      Y: -4
+      Angle: 0
+    Saved:
+      - Class: rviz_default_plugins/Orbit
+        Name: 3D orbit
+        Target Frame: base_link
+        Distance: 9
+        Pitch: 0.8
+        Yaw: 0.8
+Window Geometry:
+  Width: 1100
+  Height: 800

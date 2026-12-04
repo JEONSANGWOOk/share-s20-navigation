@@ -1,7 +1,7 @@
 """Plan a route on an occupancy grid derived from the SHARE mesh."""
 import heapq
 import json
-from math import cos, gcd, hypot, pi, sin
+from math import atan2, ceil, cos, gcd, hypot, pi, sin
 from pathlib import Path
 
 import numpy as np
@@ -157,6 +157,91 @@ def door_approach_point(previous, entry, exit, narrow):
         cells = np.floor((line - ORIGIN) / SIZE).astype(int)
         if np.all((cells >= 0) & (cells < narrow.shape[1:])) and narrow[index, *cells.T].all():
             return [*point.tolist(), float(heading), True, "door_approach"]
+    return None
+
+
+def clear_straight_segment(start, goal, oriented, *, minimum_length=.30, lateral_margin=.03):
+    """Check the surveyed robot footprint along a waypoint-to-waypoint line."""
+    start, goal = np.asarray(start), np.asarray(goal)
+    delta = goal - start
+    length = np.linalg.norm(delta)
+    if length < minimum_length:
+        return None
+    heading = atan2(delta[1], delta[0])
+    index = int(np.argmin(abs(np.angle(np.exp(1j * (HEADING_ANGLES - heading))))))
+    normal = np.array([-sin(heading), cos(heading)])
+    line = np.linspace(start, goal, ceil(length / (SIZE / 3)) + 1)
+    steps = ceil(lateral_margin / SIZE)
+    offsets = np.linspace(-lateral_margin, lateral_margin, 2 * steps + 1)
+    samples = line[None, :, :] + offsets[:, None, None] * normal
+    cells = np.floor((samples.reshape(-1, 2) - ORIGIN) / SIZE).astype(int)
+    if np.all((cells >= 0) & (cells < oriented.shape[1:])) and oriented[index, *cells.T].all():
+        return heading
+    return None
+
+
+def straighten_route(points, oriented, *, lateral_margin=.03, preserve_corners=False):
+    """Replace runs of a planned route with footprint-checked straight segments."""
+    reduced = [points[0]]
+    remaining = [(0, len(points) - 1)]
+    while remaining:
+        start, end = remaining.pop()
+        a, b = points[start], points[end]
+        if end - start <= 1:
+            reduced.append(b)
+            continue
+        chord = b - a
+        relative = points[start + 1:end] - a
+        distance = abs(relative[:, 0] * chord[1] - relative[:, 1] * chord[0])
+        length = np.linalg.norm(chord)
+        nearly_straight = length > .025 and distance.max() <= .12 * length
+        # A small correction inside an existing aisle need not pass the wider corner-cut test.
+        margin = .03 if nearly_straight else lateral_margin
+        if (nearly_straight or not preserve_corners) and clear_straight_segment(
+            a, b, oriented, minimum_length=.025, lateral_margin=margin,
+        ) is not None:
+            reduced.append(b)
+            continue
+        split = start + 1 + int(np.argmax(distance)) if np.any(distance) else (start + end) // 2
+        remaining.extend(((split, end), (start, split)))
+    return np.asarray(reduced)
+
+
+def rounded_waypoint(start, corner, following, oriented, tolerance, *, lateral_margin=0.):
+    """Sample a straight approach and a tangent circular arc through a clear corner."""
+    start, corner, following = np.asarray(start), np.asarray(corner), np.asarray(following)
+    first, second = corner - start, following - corner
+    lengths = np.linalg.norm([first, second], axis=1)
+    if min(lengths) < .55:
+        return None
+    incoming, outgoing = first / lengths[0], second / lengths[1]
+    turn = atan2(incoming[0] * outgoing[1] - incoming[1] * outgoing[0], incoming @ outgoing)
+    if not np.deg2rad(18.) <= abs(turn) <= np.deg2rad(110.):
+        return None
+    half = abs(turn) / 2
+    radius = min(.55, .8 * tolerance / (1. / cos(half) - 1.))
+    setback = radius * np.tan(half)
+    if radius < .25 or setback > min(lengths) - .25:
+        return None
+    tangent = corner - setback * incoming
+    bearing = atan2(*incoming[::-1])
+    normal = np.array([-incoming[1], incoming[0]]) * np.sign(turn)
+    center = tangent + radius * normal
+    angles = np.linspace(0., turn, ceil(radius * abs(turn) / (SIZE / 3)) + 1)
+    arc = center - radius * np.column_stack((np.cos(angles) * normal[0] - np.sin(angles) * normal[1],
+                                            np.sin(angles) * normal[0] + np.cos(angles) * normal[1]))
+    line = np.linspace(start, tangent, ceil(np.linalg.norm(tangent - start) / (SIZE / 3)) + 1)
+    tail = arc[-1] + np.linspace(.04, .20, 5)[:, None] * outgoing
+    points = np.vstack((line[:-1], arc, tail))
+    headings = np.r_[np.full(len(line) - 1, bearing), bearing + angles, np.full(len(tail), bearing + turn)]
+    normals = np.column_stack((-np.sin(headings), np.cos(headings)))
+    steps = ceil(lateral_margin / SIZE)
+    offsets = np.linspace(-lateral_margin, lateral_margin, 2 * steps + 1)
+    samples = points + offsets[:, None, None] * normals
+    cells = np.floor((samples - ORIGIN) / SIZE).astype(int)
+    bins = np.argmin(abs(np.angle(np.exp(1j * (headings[:, None] - HEADING_ANGLES)))), axis=1)
+    if np.all((cells >= 0) & (cells < oriented.shape[1:])) and oriented[bins, cells[..., 0], cells[..., 1]].all():
+        return points, headings
     return None
 
 

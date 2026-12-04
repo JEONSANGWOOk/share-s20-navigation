@@ -34,6 +34,7 @@ try:
         obstacle_edit_masks, oriented_path,
     )
     from sim_lidar import scan_lidar, scan_lidar_ranges
+    from moving_traffic import MovingTraffic
     import drive_settings
 
     driving = drive_settings.load()
@@ -56,10 +57,16 @@ try:
     components = np.load(ROOT / "drivable_components.npy")
     oriented = np.load(ROOT / "oriented.npy")
     narrow_oriented = np.load(ROOT / "oriented_narrow.npy")
+    known_door = ([4.34, -3.69], [6.90, -3.69])
+    known_door_components = None
     occupied = np.load(ROOT / "lidar_obstacles.npy")
     scanned_occupied = occupied
+    added_occupied = np.zeros_like(occupied)
     scanned_maps = grid, components, oriented, narrow_oriented
     floor_profile = np.load(ROOT / "floor_profile.npy")
+    surveyed_floor = np.load(ROOT / "nav_floor_support.npy")
+    traffic = MovingTraffic(stage, floor_profile)
+    moving_kind = moving_start = None
     obstacles = []
     removed_regions = []
     removed_corner = None
@@ -72,6 +79,7 @@ try:
     last_scan = -1.0
     picking_obstacle = False
     drive_targets = []
+    paused_drive_targets = None
     next_target = 0
     cells = np.argwhere(grid)
     seed = json.loads((ROOT / "route.json").read_text())["points"]
@@ -81,6 +89,7 @@ try:
     ros_peer = ("127.0.0.1", 47832)
     ros_goal = None
     ros_route_id = None
+    resume_goal = None
     repeat_route = None
     repeat_rounds = 0
     repeat_leg = 0
@@ -383,8 +392,8 @@ try:
             print(f"Route unavailable: {exc}", flush=True)
         draw_map()
 
-    def drive_ros_route(route, headings, doors, labels=None):
-        global ros_goal, ros_route_id, pending, nav_enabled
+    def drive_ros_route(route, headings, doors, labels=None, rviz_goal=False):
+        global ros_goal, ros_route_id, resume_goal, pending, nav_enabled
         if ros_mode:
             if door_pick:
                 status.text = "Finish picking the door entry and exit first."
@@ -428,9 +437,15 @@ try:
                     poses[entry].append(approach[2])
             for index, approach in sorted(door_approaches.items(), reverse=True):
                 poses.insert(index, approach)
+            if rviz_goal and doors.get(0) == 1 and route[0][0] < route[1][0] and points[0][0] >= 3.9:
+                runup = [2.35, -.85]
+                heading = math.atan2(runup[1] - points[0][1], runup[0] - points[0][0])
+                poses.insert(0, [*runup, heading, False, "door_runup"])
             ros_route_id = uuid.uuid4().hex
             ros_goal = {"type": "goals", "id": ros_route_id, "poses": poses,
-                        "waypoint_labels": labels, "narrow": narrow_mode, "drive_settings": driving}
+                        "waypoint_labels": labels, "narrow": narrow_mode, "drive_settings": driving,
+                        "start_index": 0, "rviz_goal": rviz_goal}
+            resume_goal = dict(ros_goal)
             nav_enabled = True
             pending = None
             status.text = "Waiting for Nav2 to accept the waypoints."
@@ -480,35 +495,71 @@ try:
 
     def drive():
         global drive_started, last_marker_update, last_scan, drive_targets, next_target
+        global ros_goal, ros_route_id, resume_goal, nav_enabled, pending, paused_drive_targets
         if ros_mode:
-            stop()
-            drive_ros_route(waypoints, waypoint_headings, door_segments)
+            if nav_enabled:
+                return
+            if resume_goal is not None and resume_goal["start_index"] < len(resume_goal["poses"]):
+                end_jog()
+                jog_actual.fill(0.)
+                ros_route_id = uuid.uuid4().hex
+                ros_goal = dict(resume_goal, id=ros_route_id, drive_settings=driving)
+                resume_goal = dict(ros_goal)
+                pending = None
+                nav_enabled = True
+                status.text = "Resuming toward the next unfinished waypoint."
+                print(status.text, flush=True)
+            else:
+                stop()
+                drive_ros_route(waypoints, waypoint_headings, door_segments)
             return
-        plan_selected()
+        if paused_drive_targets:
+            heading = int(np.argmin(abs(np.angle(np.exp(1j * (HEADING_ANGLES - math.radians(yaw.Get())))))))
+            try:
+                pending, angles = plan(paused_drive_targets, origin=tuple(xyz.Get())[:2], heading=heading)
+                write_motion(pending, angles)
+            except (ValueError, RuntimeError) as error:
+                status.text = str(error)
+                return
+            drive_targets = paused_drive_targets
+            paused_drive_targets = None
+        else:
+            plan_selected()
+            drive_targets = [ORIGIN + (np.asarray(nearest(cells, point)) + .5) * SIZE
+                             for point in waypoints or [seed[-1]]]
         if pending is not None:
             drive_started = time.monotonic()
             last_marker_update = last_scan = -1.0
-            drive_targets = [ORIGIN + (np.asarray(nearest(cells, point)) + .5) * SIZE
-                             for point in waypoints or [seed[-1]]]
             next_target = 0
             status.text = "Driving waypoints." if waypoints else "Driving the demo route."
             print(status.text, flush=True)
 
-    def stop():
+    def stop(*, remember=False):
         global drive_started, ros_goal, ros_command, jog_held, nav_enabled, jog_heading
-        global ros_route_id, repeat_route
+        global ros_route_id, repeat_route, resume_goal, ros_turn_heading, paused_drive_targets
         drive_started = None
+        if not remember:
+            paused_drive_targets = None
         if ros_mode:
             ros_goal = None
             ros_route_id = None
-            repeat_route = None
+            if not remember:
+                repeat_route = None
+                resume_goal = None
             ros_command = (0., 0.)
+            ros_turn_heading = None
             jog_held = False
             nav_enabled = False
             jog_heading = None
             jog_actual.fill(0.)
             send_ros({"type": "cancel"})
         status.text = "Drive paused."
+
+    def pause():
+        global paused_drive_targets
+        if not ros_mode and drive_started is not None:
+            paused_drive_targets = drive_targets[next_target:]
+        stop(remember=True)
 
     def send_ros(message):
         ros_link.sendto(json.dumps(message, separators=(",", ":")).encode(), ros_peer)
@@ -563,7 +614,7 @@ try:
         return point, new_angle
 
     def step_ros():
-        global ros_turn_heading, ros_route_id, nav_enabled, repeat_route, repeat_leg
+        global ros_turn_heading, ros_route_id, nav_enabled, repeat_route, repeat_leg, resume_goal
         global ros_command, ros_command_at, ros_goal, ros_map, pending, lidar_hits
         global ros_tick_at, telemetry_at, ros_draw_at, ros_reset, start_xy
         global active_nav_narrow
@@ -584,6 +635,8 @@ try:
                 ros_command_at = now
             elif kind == "ack" and ros_goal is not None and message["id"] == ros_goal["id"]:
                 ros_goal = None
+            elif kind == "route_progress" and resume_goal is not None and message["id"] == resume_goal["id"]:
+                resume_goal["start_index"] = max(resume_goal["start_index"], message["next_index"])
             elif kind == "status":
                 status.text = message["text"] if repeat_route is None else f"{repeat_label()} · {message['text']}"
                 print(status.text, flush=True)
@@ -593,6 +646,8 @@ try:
                 nav_enabled = False
                 status.text = message["text"]
                 print(status.text, flush=True)
+                if message["ok"]:
+                    resume_goal = None
                 if repeat_route is not None:
                     if message["ok"]:
                         repeat_leg += 1
@@ -606,18 +661,37 @@ try:
                         repeat_route = None
             elif kind == "nav_mode":
                 active_nav_narrow = bool(message["narrow"])
-            elif kind == "path":
-                route = np.asarray(message["points"])
-                if route.ndim == 2 and len(route) >= 2:
-                    pending = route
-                    with Usd.EditContext(stage, stage.GetSessionLayer()):
-                        curve = UsdGeom.BasisCurves.Get(stage, "/World/PlannedRoute")
-                        curve.GetPointsAttr().Set([
-                            Gf.Vec3f(*point, floor_height(point[1], floor_profile) + .07)
-                            for point in route
-                        ])
-                        curve.GetCurveVertexCountsAttr().Set([len(route)])
-                    updated_map = True
+            elif kind == "rviz_goal":
+                if ros_reset is not None or ros_map is None:
+                    status.text = "RViz goal ignored: wait for the SLAM map."
+                    continue
+                x, y, heading = message["pose"]
+                clear_waypoints()
+                crossing = rviz_door_crossing(tuple(xyz.Get())[:2], (x, y))
+                if crossing is not None:
+                    if not append_door_lane(crossing):
+                        continue
+                    print("RViz goal crosses the surveyed doorway. Added door entry and exit.", flush=True)
+                waypoints.append([x, y])
+                waypoint_headings[len(waypoints) - 1] = math.degrees(heading)
+                draw_map()
+                drive_ros_route(waypoints, waypoint_headings, door_segments, rviz_goal=True)
+            elif kind == "rviz_initial_pose":
+                x, y, heading = message["pose"]
+                request_start(np.array([x, y]), heading)
+            elif kind == "path" and (message.get("id") == ros_route_id
+                                    or (ros_route_id is None and not message["points"])):
+                route = np.asarray(message["points"]).reshape(-1, 2)
+                pending = route if len(route) >= 2 else None
+                with Usd.EditContext(stage, stage.GetSessionLayer()):
+                    curve = UsdGeom.BasisCurves.Get(stage, "/World/PlannedRoute")
+                    curve.CreateTypeAttr(UsdGeom.Tokens.linear).Set(UsdGeom.Tokens.linear)
+                    curve.GetPointsAttr().Set(Vt.Vec3fArray([
+                        Gf.Vec3f(*point, floor_height(point[1], floor_profile) + .07)
+                        for point in route
+                    ]))
+                    curve.GetCurveVertexCountsAttr().Set([len(route)] if len(route) >= 2 else [])
+                updated_map = True
             elif kind == "map":
                 if ros_reset is None:
                     ros_map = np.frombuffer(zlib.decompress(base64.b64decode(message["data"])), dtype=np.uint8).reshape(510, 330)
@@ -647,6 +721,7 @@ try:
                 send_ros(ros_reset)
             return
         x, y, _ = xyz.Get()
+        traffic.step(now, (x, y), occupied)
         angle = math.radians(yaw.Get())
         if nav_enabled and now - ros_command_at < .35:
             command = ros_command
@@ -667,6 +742,7 @@ try:
         heading = int(np.argmin(abs(np.angle(np.exp(1j * (HEADING_ANGLES - new_angle))))))
         pose_map = narrow_oriented if use_narrow else oriented
         allowed = all(0 <= cell[i] < grid.shape[i] for i in range(2)) and pose_map[heading, *cell]
+        allowed = allowed and traffic.allows_robot_step((x, y), trial)
         if allowed and (linear or angular):
             x, y = trial
             angle = new_angle
@@ -679,11 +755,20 @@ try:
             linear = angular = 0.
         if now - telemetry_at >= .1:
             telemetry_at = now
-            ranges, lidar_hits = scan_lidar_ranges(occupied, (x, y, angle))
+            ranges, lidar_hits = scan_lidar_ranges(traffic.scan_grid(occupied), (x, y, angle))
             update_lidar_display((x, y, angle), lidar_hits)
-            send_ros({"type": "telemetry", "pose": [x,y,angle], "velocity": [linear,angular],
+            telemetry = {"type": "telemetry", "pose": [x,y,angle], "velocity": [linear,angular],
                       "ranges": ranges.tolist(), "drive_settings": driving,
-                      "obstacle_edits": [removed_regions, [point.tolist() for point in obstacles]]})
+                      "obstacle_edits": [removed_regions, [point.tolist() for point in obstacles]]}
+            if use_narrow:
+                telemetry["door_obstacle_ranges"] = []
+                if traffic.actors or obstacles:
+                    added_ranges, _ = scan_lidar_ranges(traffic.scan_grid(added_occupied), (x, y, angle))
+                    telemetry["door_obstacle_ranges"] = added_ranges.tolist()
+            if traffic.actors:
+                mapping_ranges, _ = scan_lidar_ranges(occupied, (x, y, angle))
+                telemetry["mapping_ranges"] = mapping_ranges.tolist()
+            send_ros(telemetry)
             if ros_goal is not None:
                 send_ros(ros_goal)
             updated_map = updated_map or now - ros_draw_at >= .3
@@ -833,6 +918,14 @@ try:
         for obstacle in obstacles:
             px, py = pixel(obstacle)
             draw.rectangle((px-3, py-3, px+3, py+3), fill="#ff5252")
+        for index, actor in enumerate(traffic.actors, 1):
+            px, py = pixel(actor.position)
+            color = "#ffaa39" if actor.kind == "Person" else "#62c5ff"
+            draw.ellipse((px-5, py-5, px+5, py+5), fill=color, outline="black")
+            draw.text((px + 7, py - 6), f"{actor.kind[0]}{index}", fill=color, stroke_width=1)
+        if moving_start is not None:
+            px, py = pixel(moving_start)
+            draw.ellipse((px-3, py-3, px+3, py+3), fill="#ffffff")
         for x0, y0, x1, y1 in removed_regions:
             draw.rectangle((*pixel((x0, y1)), *pixel((x1, y0))), outline="#ffd466", width=2)
         if removed_corner is not None:
@@ -902,6 +995,20 @@ try:
 
     def accept_pick(pos):
         global start_xy, pending, pick_start, picking_obstacle, door_pick, removed_corner
+        global moving_kind, moving_start
+        if moving_kind is not None:
+            if moving_start is None:
+                moving_start = pos
+                status.text = f"{moving_kind}: select the other end of the patrol."
+            else:
+                issue = traffic.add(moving_kind, moving_start, pos, occupied, surveyed_floor, tuple(xyz.Get())[:2])
+                if issue:
+                    status.text = issue
+                else:
+                    status.text = f"{moving_kind} {len(traffic.actors)} added. Patrol repeats between both points."
+                    moving_kind = moving_start = None
+            draw_map()
+            return
         if removing_obstacle:
             if removed_corner is None:
                 removed_corner = pos
@@ -941,6 +1048,8 @@ try:
                 status.text = "Door lane checked. Press Drive to align and pass through."
                 draw_map()
                 return
+            if resume_goal is not None:
+                stop()
             waypoints.append(pos.tolist())
             status.text = f"Waypoint {len(waypoints)} added: X {pos[0]:.2f}, Y {pos[1]:.2f}."
             draw_map()
@@ -984,12 +1093,21 @@ try:
         stop()
         obstacles.append(np.asarray(pos))
         with Usd.EditContext(stage, stage.GetSessionLayer()):
-            cube = UsdGeom.Cube.Define(stage, f"/World/TestObstacle_{len(obstacles)}")
-            cube.CreateSizeAttr(.4)
-            cube.AddTranslateOp().Set(Gf.Vec3d(*pos, floor_height(pos[1], floor_profile) + .2))
-            cube.CreateDisplayColorAttr([Gf.Vec3f(.9, .12, .07)])
+            path = f"/World/TestObstacle_{len(obstacles)}"
+            barrel = obstacle_type.model.get_item_value_model().as_int == 1
+            if barrel:
+                obstacle = UsdGeom.Cylinder.Define(stage, path)
+                obstacle.CreateHeightAttr(.4)
+                obstacle.CreateRadiusAttr(.2)
+                obstacle.CreateAxisAttr(UsdGeom.Tokens.z)
+            else:
+                obstacle = UsdGeom.Cube.Define(stage, path)
+                obstacle.CreateSizeAttr(.4)
+            obstacle.AddTranslateOp().Set(Gf.Vec3d(*pos, floor_height(pos[1], floor_profile) + .2))
+            obstacle.CreateDisplayColorAttr([Gf.Vec3f(.9, .12, .07)])
+            obstacle.GetPrim().SetDisplayName(f"{'Barrel' if barrel else 'Box'} {len(obstacles)}")
         refresh_obstacle_maps()
-        status.text = "Obstacle added. Select Drive to replan."
+        status.text = f"{'Barrel' if barrel else 'Box'} added. Select Drive."
         draw_map()
 
     def pick_obstacle():
@@ -1002,8 +1120,43 @@ try:
 
     def cancel_obstacle_pick():
         global picking_obstacle, removing_obstacle, removed_corner
+        global moving_kind, moving_start
         picking_obstacle = removing_obstacle = False
         removed_corner = None
+        moving_kind = moving_start = None
+
+    def pick_moving_actor(kind):
+        global moving_kind, pick_start
+        cancel_obstacle_pick()
+        if map_view_mode:
+            toggle_map_view()
+        pick_start = False
+        moving_kind = kind
+        status.text = f"{kind}: select the start of a clear patrol line."
+
+    def toggle_traffic():
+        traffic.running = not traffic.running
+        traffic_button.text = "Pause traffic" if traffic.running else "Resume traffic"
+
+    def clear_traffic():
+        cancel_obstacle_pick()
+        traffic.clear()
+        status.text = "Moving traffic cleared."
+        draw_map()
+
+    def add_demo_traffic():
+        cancel_obstacle_pick()
+        scene_traffic = (
+            ("Person", [6.65, -4.0], [7.75, -4.0]),
+            ("AGV", [7.30, -5.10], [7.30, -6.20]),
+            ("AGV", [6.25, -7.0], [6.25, -8.05]),
+            ("AGV", [7.55, -8.50], [7.55, -10.50]),
+        )
+        before = len(traffic.actors)
+        for kind, start, end in scene_traffic:
+            traffic.add(kind, start, end, occupied, surveyed_floor, tuple(xyz.Get())[:2])
+        status.text = f"Demo traffic: {len(traffic.actors) - before} moving actors added."
+        draw_map()
 
     def pick_remove_scanned():
         global removing_obstacle
@@ -1014,20 +1167,21 @@ try:
         status.text = "Click the first corner around the scanned object."
 
     def refresh_obstacle_maps():
-        global occupied, grid, components, oriented, narrow_oriented, cells, pending
+        global occupied, added_occupied, grid, components, oriented, narrow_oriented, cells, pending
         if removed_regions or obstacles:
             from scipy.ndimage import label
 
             support = np.load(ROOT / "nav_floor_support.npy")
             dimensions = json.loads((ROOT / "moma_dimensions.json").read_text())
-            removed, added = obstacle_edit_masks(scanned_occupied.shape, removed_regions, obstacles)
-            occupied = (scanned_occupied & ~removed) | added
+            removed, added_occupied = obstacle_edit_masks(scanned_occupied.shape, removed_regions, obstacles)
+            occupied = (scanned_occupied & ~removed) | added_occupied
             oriented = footprint_maps(support, occupied, dimensions)
             narrow_oriented = footprint_maps(support, occupied, dimensions, padding=.012)
             grid = np.any(oriented, axis=0)
             components, _ = label(grid)
         else:
             occupied = scanned_occupied
+            added_occupied = np.zeros_like(occupied)
             grid, components, oriented, narrow_oriented = scanned_maps
         cells = np.argwhere(grid)
         if drive_started is None:
@@ -1121,6 +1275,44 @@ try:
         door_pick = 1
         status.text = "Click the door centerline before the door, then beyond it."
 
+    def rviz_door_crossing(start, goal):
+        global known_door_components
+        if known_door_components is None:
+            from scipy.ndimage import label
+
+            # Split the surveyed room and corridor at the opening to identify each side.
+            walkable = np.any(scanned_maps[3], axis=0)
+            x, low = np.floor((np.array([5.60, -4.60]) - ORIGIN) / SIZE).astype(int)
+            high = int(math.floor((-2.80 - ORIGIN[1]) / SIZE))
+            walkable[x, low:high + 1] = False
+            known_door_components, _ = label(walkable)
+
+        def side(point):
+            cell = tuple(np.floor((np.asarray(point) - ORIGIN) / SIZE).astype(int))
+            if all(0 <= value < size for value, size in zip(cell, known_door_components.shape)):
+                return known_door_components[cell]
+            return 0
+
+        entry_side, exit_side = map(side, known_door)
+        sides = side(start), side(goal)
+        if not entry_side or not exit_side or entry_side == exit_side:
+            return None
+        if sides == (entry_side, exit_side):
+            return known_door
+        if sides == (exit_side, entry_side):
+            return known_door[::-1]
+        return None
+
+    def append_door_lane(lane):
+        if door_lane(*lane, narrow_oriented, adjust=False) is None:
+            status.text = "The surveyed doorway is blocked. Check the 2D map."
+            draw_map()
+            return False
+        index = len(waypoints)
+        waypoints.extend(list(point) for point in lane)
+        door_segments[index] = index + 1
+        return True
+
     def add_known_door():
         global door_pick, pick_start, pending
         stop()
@@ -1132,21 +1324,16 @@ try:
         if map_view_mode:
             toggle_map_view()
         previous = waypoints[-1] if waypoints else tuple(xyz.Get())[:2]
-        lane = ([4.34, -3.69], [6.90, -3.69])
+        lane = known_door
         if previous[0] > (lane[0][0] + lane[1][0]) / 2:
             lane = lane[::-1]
-        if door_lane(*lane, narrow_oriented, adjust=False) is None:
-            status.text = "The surveyed doorway is blocked. Check the 2D map."
-            draw_map()
+        if not append_door_lane(lane):
             return
-        index = len(waypoints)
-        waypoints.extend(list(point) for point in lane)
-        door_segments[index] = index + 1
         pending = None
-        status.text = f"Door waypoints {index + 1} and {index + 2} added. Press Drive."
+        status.text = f"Door waypoints {len(waypoints) - 1} and {len(waypoints)} added. Press Drive."
         draw_map()
 
-    def request_start(pos):
+    def request_start(pos, heading=None):
         global ros_reset, ros_reset_at, ros_reset_pose, pick_start
         if ros_reset is not None:
             return
@@ -1156,12 +1343,12 @@ try:
             status.text = "Select a scanned floor cell for MoMa."
             return
         valid = np.flatnonzero(oriented[:, *cell])
-        angle = math.radians(yaw.Get())
-        heading = valid[np.argmin(abs(np.angle(np.exp(1j * (HEADING_ANGLES[valid] - angle)))))]
+        angle = math.radians(yaw.Get()) if heading is None else heading
+        heading_index = valid[np.argmin(abs(np.angle(np.exp(1j * (HEADING_ANGLES[valid] - angle)))))]
         stop()
         pick_start = False
         ros_reset_at = time.monotonic()
-        ros_reset_pose = (*xy, HEADING_ANGLES[heading])
+        ros_reset_pose = (*xy, HEADING_ANGLES[heading_index])
         ros_reset = {"type": "reset", "id": uuid.uuid4().hex}
         status.text = "Resetting SLAM and setting the initial position."
 
@@ -1323,7 +1510,7 @@ try:
             with ui.HStack(height=28):
                 ui.Button("Plan route", clicked_fn=plan_selected)
                 ui.Button("Drive", clicked_fn=drive)
-                ui.Button("Pause", clicked_fn=stop)
+                ui.Button("Pause", clicked_fn=pause)
                 ui.Button("Drive settings", clicked_fn=show_settings)
             if ros_mode:
                 with ui.HStack(height=26):
@@ -1343,10 +1530,18 @@ try:
                     ui.Button("Repeat test", clicked_fn=start_repeat)
             status = ui.Label("", height=32, word_wrap=True)
             with ui.HStack(height=27):
+                obstacle_type = ui.ComboBox(0, "Box", "Barrel", width=75)
                 ui.Button("Add obstacle", clicked_fn=pick_obstacle)
                 ui.Button("Clear added", clicked_fn=clear_obstacles)
                 ui.Button("Remove scanned", clicked_fn=pick_remove_scanned)
                 ui.Button("Restore scanned", clicked_fn=restore_scanned)
+            if ros_mode:
+                with ui.HStack(height=27):
+                    ui.Button("Add person", clicked_fn=lambda: pick_moving_actor("Person"))
+                    ui.Button("Add AGV", clicked_fn=lambda: pick_moving_actor("AGV"))
+                    ui.Button("Demo traffic", clicked_fn=add_demo_traffic)
+                    traffic_button = ui.Button("Pause traffic", clicked_fn=toggle_traffic)
+                    ui.Button("Clear traffic", clicked_fn=clear_traffic)
             with ui.HStack(height=22):
                 ui.Label("Wheel zoom | Right/middle drag")
                 ui.Button("-", width=25, clicked_fn=lambda: zoom_map([.5, .5], -1))
@@ -1490,6 +1685,141 @@ try:
         assert status.text == "Nav2 reached all waypoints."
         tolerance = driving["goal_xy"] if waypoint_transition else .15
         assert np.linalg.norm(position - waypoints[-1]) <= tolerance
+    if ros_mode and os.environ.get("S20_TEST_MOVING_TRAFFIC"):
+        test_pose = (7.15, -2.35, -math.pi / 2)
+        set_pose(test_pose)
+        add_demo_traffic()
+        assert [actor.kind for actor in traffic.actors] == ["Person", "AGV", "AGV", "AGV"]
+        initial_positions = [actor.position.copy() for actor in traffic.actors]
+        _, static_hits = scan_lidar_ranges(occupied, test_pose)
+        deadline = time.monotonic() + .8
+        while time.monotonic() < deadline:
+            step_ros()
+            app.update()
+        assert all(np.linalg.norm(actor.position - initial) > .10
+                   for actor, initial in zip(traffic.actors, initial_positions))
+        dynamic_scan, dynamic_hits = scan_lidar_ranges(traffic.scan_grid(occupied), test_pose)
+        static_scan, _ = scan_lidar_ranges(occupied, test_pose)
+        assert np.any((dynamic_scan > 0.) & ((static_scan == 0.) | (dynamic_scan < static_scan)))
+        assert len(static_hits) and len(dynamic_hits)
+        assert all(stage.GetPrimAtPath(f"/World/MovingTraffic/{actor.kind}_{i}")
+                   for i, actor in enumerate(traffic.actors, 1))
+        view([9.2, -.9, 5.2], [7.1, -6.6, .25])
+        print("Moving traffic verified in Isaac Sim: one pedestrian, three AGVs and live LiDAR returns.", flush=True)
+    if ros_mode and os.environ.get("S20_TEST_ROUNDED"):
+        set_pose([3.0, -1., math.pi / 2])
+        deadline = time.monotonic() + 45.
+        while ros_map is None and time.monotonic() < deadline:
+            step_ros()
+            app.update()
+        assert ros_map is not None
+        waypoints.extend([[3.0, .25], [4.25, .25]])
+        drive()
+        rounded = False
+        furthest_x = 3.0
+        deadline = time.monotonic() + 45.
+        while nav_enabled and time.monotonic() < deadline:
+            step_ros()
+            app.update()
+            rounded |= status.text.startswith("Following straight line and rounded corner")
+            furthest_x = max(furthest_x, xyz.Get()[0])
+        assert rounded and status.text == "Nav2 reached all waypoints.", status.text
+        assert 4.17 <= xyz.Get()[0] <= furthest_x <= 4.29, xyz.Get()
+        print(f"Rounded corner and forward waypoint handoff verified: final {xyz.Get()}.", flush=True)
+        clear_waypoints()
+    if ros_mode and (os.environ.get("S20_TEST_STRAIGHT") or os.environ.get("S20_TEST_LINE_REFERENCE")):
+        start_xy = [7.15, -2.35]
+        set_pose([*start_xy, -math.pi / 2 + .18])
+        deadline = time.monotonic() + 45.
+        while ros_map is None and time.monotonic() < deadline:
+            step_ros()
+            app.update()
+        assert ros_map is not None
+        waypoints.append([7.15, -4.65])
+        waypoint_headings[0] = 0.
+        drive()
+        positions = []
+        disturbance = bool(os.environ.get("S20_TEST_LINE_REFERENCE"))
+        displaced = False
+        deadline = time.monotonic() + 50.
+        while nav_enabled and time.monotonic() < deadline:
+            step_ros()
+            app.update()
+            if status.text.startswith("Driving straight"):
+                x, y = tuple(xyz.Get())[:2]
+                positions.append((x, y))
+                if disturbance and not displaced and y < -2.65:
+                    set_pose([x + .08, y, math.radians(yaw.Get()) + .035])
+                    displaced = True
+                route_curve = UsdGeom.BasisCurves.Get(stage, "/World/PlannedRoute")
+                rendered = np.asarray(route_curve.GetPointsAttr().Get())[:, :2]
+                assert route_curve.GetTypeAttr().Get() == UsdGeom.Tokens.linear
+                assert pending is not None and pending.shape == (2, 2)
+                assert np.allclose(rendered, pending, atol=1e-6)
+        assert status.text == "Nav2 reached all waypoints.", status.text
+        assert positions
+        deviation = max(abs(point[0] - 7.15) for point in positions)
+        if disturbance:
+            assert displaced and .065 <= deviation <= .11, deviation
+            final_error = abs(positions[-1][0] - 7.15)
+            assert final_error < .025, final_error
+            print(f"30 cm reference corrected an 8 cm lateral disturbance to {final_error * 100:.1f} cm.", flush=True)
+        else:
+            assert deviation < .025, deviation
+        assert abs(math.remainder(math.radians(yaw.Get()), 2 * math.pi)) <= math.radians(driving["goal_yaw_deg"])
+        print(f"Straight waypoint and Isaac Sim route verified: lateral deviation {deviation:.3f} m.", flush=True)
+        clear_waypoints()
+    if ros_mode and os.environ.get("S20_TEST_STRAIGHT"):
+        add_obstacle(np.array([7.15, -6.20]))
+        waypoints.append([7.15, -7.65])
+        drive()
+        detour_deviation = 0.
+        closest_obstacle = math.inf
+        deadline = time.monotonic() + 70.
+        while nav_enabled and time.monotonic() < deadline:
+            step_ros()
+            app.update()
+            position = tuple(xyz.Get())[:2]
+            detour_deviation = max(detour_deviation, abs(position[0] - 7.15))
+            closest_obstacle = min(closest_obstacle, math.dist(position, [7.15, -6.20]))
+        assert status.text == "Nav2 reached all waypoints.", status.text
+        assert detour_deviation > .55 and closest_obstacle > .55
+        assert math.dist(tuple(xyz.Get())[:2], waypoints[-1]) <= driving["goal_xy"]
+        print(f"Added obstacle bypassed; lateral deviation {detour_deviation:.2f} m; "
+              f"closest center distance {closest_obstacle:.2f} m; reached target at {xyz.Get()}.", flush=True)
+        clear_waypoints()
+    if ros_mode and os.environ.get("S20_TEST_RESUME"):
+        start_xy = [7.15, -4.45]
+        set_pose([*start_xy, math.pi / 2])
+        deadline = time.monotonic() + 45.
+        while ros_map is None and time.monotonic() < deadline:
+            step_ros()
+            app.update()
+        assert ros_map is not None
+        waypoints.extend([[7.15, y] for y in (-4.05, -3.20, -2.35)])
+        drive()
+        deadline = time.monotonic() + 35.
+        while resume_goal is not None and resume_goal["start_index"] == 0 and time.monotonic() < deadline:
+            step_ros()
+            app.update()
+        assert resume_goal is not None and resume_goal["start_index"] == 1, status.text
+        pause()
+        stopped = tuple(xyz.Get())
+        deadline = time.monotonic() + .7
+        while time.monotonic() < deadline:
+            step_ros()
+            app.update()
+        assert tuple(xyz.Get()) == stopped
+        drive()
+        assert ros_goal["start_index"] == 1
+        print("Resume verified: first waypoint skipped, continuing to waypoint 2.", flush=True)
+        deadline = time.monotonic() + 60.
+        while nav_enabled and time.monotonic() < deadline:
+            step_ros()
+            app.update()
+        assert status.text == "Nav2 reached all waypoints.", status.text
+        assert math.dist(tuple(xyz.Get())[:2], waypoints[-1]) <= driving["goal_xy"]
+        print("Pause and resume completed the route in Isaac Sim.", flush=True)
     if ros_mode and os.environ.get("S20_TEST_WAYPOINT_TURN"):
         set_pose([7.15, -4.45, math.pi / 2])
         start_xy = [7.15, -4.45]

@@ -5,6 +5,17 @@ from pathlib import Path
 
 PATH = Path(__file__).with_name("drive_settings.json")
 MAX_FORWARD_SPEED = 1.0
+FRONT_SLOWDOWN_M = .50
+OBSTACLE_STOP_M = .30
+FRONT_SLOWDOWN_RATIO = .40
+CORRIDOR_INFLATION = {
+    "inflation_layer.inflation_radius": 1.65,
+    "inflation_layer.cost_scaling_factor": 2.5,
+}
+NARROW_INFLATION = {
+    "inflation_layer.inflation_radius": .70,
+    "inflation_layer.cost_scaling_factor": 3.0,
+}
 FIELDS = {
     "forward": ("Forward (m/s)", MAX_FORWARD_SPEED, .03, MAX_FORWARD_SPEED),
     "reverse": ("Reverse (m/s)", .15, .03, .15),

@@ -6,6 +6,7 @@ __pycache__/
 *.log
 drive_settings.json
 drive_settings.tmp
+/moma-hardware.local.json
 /S20_navigation.usdc
 /S20_navigation_full.usdc
 /scan.usd
