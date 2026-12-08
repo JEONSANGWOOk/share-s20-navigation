@@ -185,6 +185,10 @@ def launch_hardware(config_path, config, enable_motion):
     manager = rviz_config["Visualization Manager"]
     manager["Displays"][0]["Topic"]["Value"] = "/map"
     del manager["Displays"][1]
+    for display in manager["Displays"]:
+        topic = display.get("Topic", {})
+        if topic.get("Value") == "/s20/active_path":
+            topic.update(Value="/plan", **{"Durability Policy": "Volatile"})
     for tool in manager["Tools"]:
         if tool["Class"] == "rviz_default_plugins/SetGoal":
             tool["Topic"]["Value"] = "/goal_pose"

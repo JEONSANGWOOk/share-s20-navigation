@@ -1,0 +1,744 @@
+<!doctype html>
+<html lang="ko"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>S20 로봇 관제</title>
+<style>
+:root{color-scheme:light;--ink:#193039;--muted:#63777e;--line:#dce6e7;--teal:#087568;--mint:#e8f6f2}
+*{box-sizing:border-box} [hidden]{display:none!important}
+body{margin:0;background:#edf2f2;color:var(--ink);font:14px system-ui,sans-serif}
+h1,h2,h3,p{margin:0}h1{font-size:19px;letter-spacing:-.03em}h2{font-size:15px}h3{font-size:13px}
+header{min-height:58px;display:flex;justify-content:space-between;align-items:center;padding:8px 24px;background:white;border-bottom:1px solid var(--line)}
+.brand{display:flex;gap:12px;align-items:center}.logo{display:grid;place-items:center;background:#143840;color:white;width:37px;height:37px;border-radius:10px;font-weight:750}
+.mode{color:var(--muted);font-weight:600}
+main{--top-height:clamp(390px,52vh,640px);display:grid;grid-template-columns:var(--sidebar-width,minmax(220px,1fr)) minmax(0,4.5fr);grid-template-rows:max-content auto;gap:12px;padding:12px;align-items:start}
+.left-panels{grid-column:1;grid-row:1/3;display:flex;flex-direction:column;min-width:0;height:var(--sidebar-height,calc(var(--top-height) + 40vh + 120px))}
+.top-panels{grid-column:2;grid-row:1;display:flex;gap:12px;align-items:flex-start;min-width:0}
+.top-panels>section,#robotPanel{display:flex;flex-direction:column;height:var(--top-height)}
+.top-panels>section{flex:var(--panel-weight,1) 1 0}
+#robotPanel{flex:none;height:var(--robot-height,var(--top-height))}
+#robotPanel>.bar{flex-shrink:0}
+#viewPanel{--panel-weight:3.1;min-width:360px}
+#activityPanel{--panel-weight:1.4;min-width:200px}
+.top-panels>section.custom-width{flex:0 1 var(--panel-width)}
+.top-panels>section>.bar{flex-shrink:0}
+.top-panels>section.custom-height{overflow:hidden}
+.robot-scroll{min-height:0;overflow:auto;padding-bottom:8px}
+section{position:relative;background:white;border:1px solid var(--line);border-radius:12px;overflow:hidden;min-width:0}
+.viewport{display:flex;flex-direction:column}
+.bar,.controls{display:flex;align-items:center;flex-wrap:wrap;gap:7px;padding:11px 13px}
+.bar{justify-content:space-between;border-bottom:1px solid var(--line)}.controls{padding:9px 13px}
+button,select{font:inherit;font-size:12px;font-weight:650;color:var(--ink);background:#fff;border:1px solid #cfdede;border-radius:7px;padding:7px 10px;cursor:pointer}
+button:hover{background:var(--mint);border-color:#8bb9b0}button:disabled{opacity:.45;cursor:default}button:focus-visible,select:focus-visible{outline:2px solid var(--teal);outline-offset:2px}
+.drive{background:var(--teal);border-color:var(--teal);color:white}.drive:hover{background:#065e54}.pause{color:#90442b}
+.badge{border-radius:999px;background:var(--mint);color:var(--teal);padding:5px 10px;font-size:12px;font-weight:700}
+.robot{padding:16px}.robot h2{font-size:30px;letter-spacing:-.04em}.robot dl,.telemetry dl{margin:12px 0 0;display:grid;gap:8px}
+.robot dl div,.telemetry dl div{display:flex;justify-content:space-between;gap:8px;padding:9px 0;border-top:1px solid var(--line)}
+dt{color:var(--muted)}dd{margin:0;font-weight:700;font-variant-numeric:tabular-nums}
+.view{position:relative;display:grid;place-items:center;background:#142127;color:#e7eff0;height:clamp(310px,41vh,570px);flex:1;min-height:180px;touch-action:none;cursor:grab}
+.top-panels .view{min-height:0}
+.view.dragging{cursor:grabbing}
+.view img,.view canvas{width:100%;height:100%;position:absolute;inset:0;object-fit:contain;pointer-events:none;user-select:none}
+#viewHelp{padding:7px 13px;border-bottom:1px solid var(--line);font-size:12px;color:var(--muted)}
+#status{color:var(--muted);font-size:12px;padding:9px 13px;overflow-wrap:anywhere}
+#events,#list{max-height:clamp(126px,22vh,240px);overflow:auto;padding:4px 13px 8px}
+#events{max-height:46vh;list-style:none;margin:0}
+.top-panels #events{flex:1;min-height:0;max-height:none;margin-bottom:10px}
+#events li{display:grid;grid-template-columns:56px 1fr;gap:9px;padding:10px 0;border-bottom:1px solid var(--line);line-height:1.4;overflow-wrap:anywhere}
+#events time{color:var(--teal);font-size:12px;font-variant-numeric:tabular-nums}
+#map{display:block;max-width:100%;max-height:33vh;margin:auto;cursor:crosshair;touch-action:none}
+.map-panel{display:flex;flex-direction:column;flex:1;min-height:170px}
+.map-panel>.bar,.map-panel>.controls{flex-shrink:0}
+.map-surface{position:relative;flex:1 1 0;min-height:0;display:flex;align-items:flex-start;padding-bottom:10px}
+.map-surface #map{max-height:100%;object-fit:contain;margin:0 auto}
+#poseArrow{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;overflow:visible}
+#list label{display:flex;align-items:center;gap:8px;padding:7px 0;border-bottom:1px solid var(--line)}
+#list small{margin-left:auto;color:var(--muted)}input{accent-color:var(--teal)}
+.station{grid-column:2;grid-row:2;display:grid;grid-template-columns:var(--telemetry-width,minmax(220px,.85fr)) minmax(350px,1.35fr);gap:12px}
+.resize-grip{position:absolute;z-index:2;opacity:.8;background:#8eaeb0;border:2px solid white;border-radius:5px;touch-action:none}
+.resize-grip:hover,.resize-grip:focus-visible{background:var(--teal);opacity:1}
+.resize-width{width:10px;height:48px;top:calc(50% - 24px);right:1px;cursor:col-resize}
+.resize-width.from-left{left:1px;right:auto}
+.resize-height{width:39px;height:9px;bottom:1px;left:calc(50% - 19px);cursor:row-resize}
+.sidebar-divider{flex:0 0 12px;position:relative;cursor:row-resize;touch-action:none}
+.sidebar-divider::after{content:"";position:absolute;top:3px;left:calc(50% - 26px);width:52px;height:6px;border-radius:5px;background:#8eaeb0}
+.sidebar-divider:hover::after,.sidebar-divider:focus-visible::after{background:var(--teal)}
+main>section.custom-height,.station>section.custom-height{overflow:auto}
+.telemetry,.control-body{padding:10px 14px}.telemetry dl{margin:0}
+.control-body{display:grid;grid-template-columns:minmax(110px,.7fr) minmax(160px,1fr) minmax(140px,.85fr);gap:12px}
+.control-body > div{min-width:0}.control-body h3{color:var(--muted);margin-bottom:9px}
+.pad{display:grid;grid-template-columns:repeat(2,1fr);gap:6px}.pad button{touch-action:none;min-height:34px}
+.axis{display:grid;grid-template-columns:34px 1fr;align-items:center;gap:5px;margin:5px 0}.axis input{min-width:0;width:100%}
+.navigation-tools{grid-column:1/-1}
+.navigation-tools summary{cursor:pointer;font-weight:700;padding:12px 14px;border-bottom:1px solid var(--line)}
+.tool-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(235px,1fr));gap:14px;padding:12px;margin:0;border:0}
+.tool-grid h3{margin-bottom:8px}.tool-grid label{display:inline-flex;align-items:center;gap:5px;margin:4px 6px 4px 0}
+.tool-grid input[type=number]{width:76px}.tool-row{display:flex;flex-wrap:wrap;gap:6px;margin:7px 0}
+#settingsFields label{display:flex;justify-content:space-between}
+#angles{font-size:12px;color:var(--muted)}
+@media(max-width:1120px){main{grid-template-columns:230px minmax(0,1fr)}.station{grid-template-columns:minmax(0,.85fr) minmax(0,1.35fr)}.top-panels{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr)}.top-panels>section{min-width:0!important}.resize-width{display:none}}
+@media(max-width:850px){main,.station,.top-panels{grid-template-columns:minmax(0,1fr)}.left-panels,.top-panels,.station{grid-column:1;grid-row:auto}.control-body{grid-template-columns:1fr 1fr}.mission{grid-column:1/-1}}
+</style></head>
+<body>
+<header><div class="brand"><span class="logo">S20</span><h1>로봇 관제 센터</h1></div><div><span class="mode" id="modeStatus">연결 확인 중</span> <button id="resetLayout">창 크기 초기화</button></div></header>
+<main>
+  <div class="left-panels">
+  <section id="robotPanel" aria-label="로봇 상태">
+    <div class="bar"><h2>로봇 상태</h2><span id="connection" class="badge">연결 중</span></div>
+    <div class="robot-scroll">
+    <div class="robot"><h2 id="robot">—</h2><dl>
+      <div><dt>운행</dt><dd id="operation">—</dd></div>
+      <div><dt>지도</dt><dd>SHARE S20</dd></div>
+      <div><dt>선택한 목표</dt><dd id="selectedCount">0</dd></div>
+      <div><dt>실기 센서</dt><dd>미연결</dd></div>
+    </dl></div>
+    <div id="dockControls" class="controls" hidden>
+      <strong id="dockStatus"></strong>
+      <button id="moveDock">가상 도크 위치·방향 변경</button>
+      <button class="drive" data-action="return_dock">충전 시뮬레이션</button>
+      <button data-action="leave_dock">이탈 시뮬레이션</button>
+    </div>
+    </div>
+  </section>
+  <div id="sidebarDivider" class="sidebar-divider" tabindex="0" role="separator" aria-orientation="horizontal"
+       aria-label="로봇 상태와 2D 지도 경계" aria-controls="robotPanel mapPanel"></div>
+  <section class="map-panel" id="mapPanel">
+    <div class="bar"><h2>2D 지도</h2><select id="mode" aria-label="지도 클릭 동작">
+      <option value="waypoint">목표 추가</option><option value="camera">3D 시점 이동</option>
+    </select></div>
+    <div class="controls"><button id="setPose">2D Pose 지정</button><button data-action="fit">맞춤</button><button data-action="extinguishers">소화기</button><button data-action="door">열린 문</button></div>
+    <p id="poseHint" role="status" hidden></p>
+    <div class="map-surface">
+      <img id="map" alt="2D 주행 지도" draggable="false">
+      <svg id="poseArrow" style="display:none" aria-hidden="true">
+        <defs><marker id="poseTip" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+          <path d="M0 0L8 4L0 8Z" fill="#ffb24a"/>
+        </marker></defs>
+        <line id="poseLine" stroke="#ffb24a" stroke-width="3" marker-end="url(#poseTip)"/>
+      </svg>
+    </div>
+  </section>
+  </div>
+  <div class="top-panels">
+    <section class="viewport" id="viewPanel">
+      <div class="bar"><h2>3D 가우시안 지도</h2><div>
+        <button data-action="interior">실내</button><button data-action="follow">로봇 따라보기</button><button data-action="overview">전체 보기</button>
+      </div></div>
+      <p id="viewHelp">왼쪽 드래그 회전 · 오른쪽 또는 휠 버튼 드래그 이동 · 휠 확대·축소</p>
+      <div id="viewportSurface" class="view"><span id="placeholder">지도 연결 중</span><img id="frame" hidden draggable="false" alt="Isaac Sim 뷰포트"><canvas id="offlineCanvas" hidden aria-label="오프라인 3D 지도"></canvas></div>
+      <p id="status" role="status"></p>
+    </section>
+    <section class="activity" id="activityPanel">
+      <div class="bar"><h2>활동 기록</h2><span id="eventCount" class="badge">0</span></div>
+      <ol id="events"></ol>
+    </section>
+  </div>
+  <div class="station">
+    <section id="telemetryPanel">
+      <div class="bar"><h2>주행 데이터</h2><span class="badge">시뮬레이션</span></div>
+      <div class="telemetry"><dl>
+        <div><dt>전후 속도</dt><dd id="linear">—</dd></div>
+        <div><dt>회전 속도</dt><dd id="angular">—</dd></div>
+        <div><dt>로봇 위치</dt><dd id="position">—</dd></div>
+        <div><dt>헤딩</dt><dd id="heading">—</dd></div>
+        <div><dt>라이다 감지점</dt><dd id="hits">—</dd></div>
+      </dl></div>
+    </section>
+    <section id="controlsPanel">
+      <div class="bar"><h2>로봇 조작</h2><div>
+        <button class="drive" data-action="drive">선택 경로 주행 / 재개</button><button class="pause" data-action="pause">일시정지</button>
+      </div></div>
+      <div class="control-body">
+        <div>
+          <h3>수동 이동 · 누르고 유지</h3>
+          <div class="pad"><button data-jog="forward">↑ 전진</button><button data-jog="reverse">↓ 후진</button>
+            <button data-jog="left">↶ 좌회전</button><button data-jog="right">↷ 우회전</button></div>
+        </div>
+        <div id="payload" hidden>
+          <h3>상부 카메라 PTZ</h3>
+          <button data-action="camera_payload">카메라 시점</button> <button id="centerPayload">정면</button>
+          <label class="axis">팬 <input id="pan" type="range" min="-160" max="160" value="0"></label>
+          <label class="axis">틸트 <input id="tilt" type="range" min="-45" max="60" value="0"></label>
+          <output id="angles"></output>
+        </div>
+        <div class="mission">
+          <h3>웨이포인트</h3>
+          <div class="pad"><button data-action="all">전체 선택</button><button data-action="none">선택 해제</button>
+          <button data-action="undo">마지막 삭제</button></div>
+          <div id="list"></div>
+        </div>
+      </div>
+    </section>
+  </div>
+  <section class="navigation-tools">
+    <details id="navigationTools">
+      <summary>내비게이션 도구와 주행 설정</summary>
+      <fieldset class="tool-grid" id="liveTools" disabled>
+        <div><h3>화면과 주행 모드</h3>
+          <label><input type="checkbox" data-toggle="mesh">메시 보기</label>
+          <label><input type="checkbox" data-toggle="lidar">라이다 표시</label>
+          <label><input type="checkbox" data-toggle="clarity">선명도</label>
+          <label><input type="checkbox" data-toggle="narrow">협소로</label>
+          <label><input type="checkbox" data-toggle="adaptive">적응형 다리</label>
+          <label><input type="checkbox" data-toggle="compact">좁은 자세</label>
+          <label>따라보기 각도 <input type="range" id="followOrbit" min="-80" max="80"></label>
+          <div class="tool-row"><button id="zoomIn">지도 +</button><button id="zoomOut">지도 −</button></div>
+        </div>
+        <div><h3>경로와 반복 주행</h3>
+          <div class="tool-row"><button data-action="plan">경로 준비</button><button data-action="clear">목표 모두 삭제</button>
+            <button data-action="known_door">기존 문 통과 추가</button><button data-action="pick_door">문 입구·출구 지정</button></div>
+          <label>왕복 횟수 <input type="number" id="repeatRounds" value="2" min="1" max="20"></label>
+          <button id="repeatRoute">반복 주행</button>
+          <div class="tool-row"><select id="headingWaypoint" aria-label="방향을 설정할 웨이포인트"></select>
+            <input type="number" id="headingAngle" min="-180" max="180" step="1" aria-label="헤딩 각도">
+            <button id="headingApply">방향 적용</button><button id="headingAuto">자동 방향</button></div>
+        </div>
+        <div><h3>장애물과 이동 객체</h3>
+          <div class="tool-row"><select id="obstacleShape" aria-label="장애물 종류"><option value="box">상자</option><option value="barrel">원통</option></select>
+            <button id="placeObstacle">장애물 배치</button><button data-action="clear_obstacles">추가 장애물 삭제</button>
+            <button data-action="remove_scanned">스캔 물체 제거</button><button data-action="restore_scanned">스캔 복원</button></div>
+          <div class="tool-row"><button data-action="person">사람 추가</button><button data-action="agv">AGV 추가</button>
+            <button data-action="demo_traffic">이동 예제</button><button data-action="pause_traffic" id="trafficToggle">이동 객체 일시정지</button>
+            <button data-action="clear_traffic">이동 객체 삭제</button></div>
+        </div>
+        <div><h3>주행 파라미터</h3><div id="settingsFields"></div>
+          <div class="tool-row"><button id="settingsDefaults">기본값 불러오기</button><button id="settingsSave">설정 저장</button></div>
+        </div>
+      </fieldset>
+    </details>
+  </section>
+  <section class="panel">
+    <h2>DEEP Robotics M20 실기 연결</h2>
+    <p id="oemStatus" role="status">제조사 SDK 연결 대기</p>
+    <p id="oemRosStatus" hidden></p>
+    <details>
+      <summary>실기 주행 모드 · 자세 · 충전</summary>
+      <div id="oemControls"></div>
+    </details>
+  </section>
+</main>
+<script src="/offline-preview.js"></script>
+<script>
+const byId = id => document.getElementById(id);
+const list = byId("list"), map = byId("map");
+let signature = "", eventSignature = "", pan, jogTimer;
+let offlineMode = null;
+const preview = offlinePreview(byId("offlineCanvas"), byId("placeholder"));
+const layoutKey = "s20-operator-layout";
+const layout = JSON.parse(localStorage.getItem(layoutKey) || "{}");
+const sidebar = document.querySelector(".left-panels");
+const divider = byId("sidebarDivider");
+function resizeSidebarSplit(size) {
+  const minimum = 145;
+  const maximum = Math.max(minimum, sidebar.clientHeight - divider.offsetHeight - 170);
+  const value = Math.round(Math.min(maximum, Math.max(minimum, size)));
+  sidebar.style.setProperty("--robot-height", value + "px");
+  layout["robotPanel-height"] = value;
+  divider.setAttribute("aria-valuemin", minimum);
+  divider.setAttribute("aria-valuemax", maximum);
+  divider.setAttribute("aria-valuenow", value);
+}
+function saveLayout() { localStorage.setItem(layoutKey, JSON.stringify(layout)); }
+let dividerDrag;
+divider.onpointerdown = event => {
+  if (event.button !== 0) return;
+  event.preventDefault();
+  dividerDrag = {y:event.clientY, height:byId("robotPanel").offsetHeight};
+  divider.setPointerCapture(event.pointerId);
+};
+divider.onpointermove = event => {
+  if (dividerDrag) resizeSidebarSplit(dividerDrag.height + event.clientY - dividerDrag.y);
+};
+divider.onpointerup = divider.onpointercancel = divider.onlostpointercapture = () => {
+  if (dividerDrag) saveLayout();
+  dividerDrag = null;
+};
+divider.onkeydown = event => {
+  if (!["ArrowUp", "ArrowDown"].includes(event.key)) return;
+  event.preventDefault();
+  resizeSidebarSplit(byId("robotPanel").offsetHeight + (event.key === "ArrowUp" ? -16 : 16));
+  saveLayout();
+};
+function resizeGrip(panelId, axis, variable, sign = 1) {
+  const panel = byId(panelId);
+  const height = axis === "height";
+  const key = panelId + "-" + axis;
+  const grip = document.createElement("div");
+  grip.tabIndex = 0;
+  grip.className = "resize-grip resize-" + axis + (sign < 0 ? " from-left" : "");
+  grip.setAttribute("role", "separator");
+  grip.setAttribute("aria-label", panel.querySelector("h2").textContent + (height ? " 높이" : " 너비"));
+  grip.setAttribute("aria-orientation", height ? "horizontal" : "vertical");
+  panel.append(grip);
+  const group = panel.parentElement;
+  const top = group.classList.contains("top-panels");
+  const sidebarWidth = panelId === "robotPanel" && !height;
+  function apply(size) {
+    const minimum = height ? (panelId === "viewPanel" ? 230 : 160)
+      : top ? parseFloat(getComputedStyle(panel).minWidth) : 190;
+    const siblings = top && !height ? [...group.children].filter(sibling => sibling !== panel) : [];
+    const reserved = siblings.reduce((total, sibling) =>
+      total + parseFloat(getComputedStyle(sibling).minWidth), 12 * siblings.length);
+    const maximum = height ? Math.max(500, innerHeight * 1.45)
+      : sidebarWidth ? sidebar.parentElement.clientWidth - 700 : group.clientWidth - (top ? reserved : 375);
+    const value = Math.round(Math.max(minimum, Math.min(maximum, size)));
+    layout[key] = value;
+    if (panelId === "mapPanel" && height) {
+      sidebar.style.setProperty("--sidebar-height", byId("robotPanel").offsetHeight + divider.offsetHeight + value + "px");
+      layout["sidebar-height"] = sidebar.clientHeight;
+    } else if (height) {
+      panel.style.height = value + "px";
+      panel.classList.add("custom-height");
+    } else if (sidebarWidth) {
+      sidebar.parentElement.style.setProperty("--sidebar-width", value + "px");
+    } else if (top) {
+      panel.style.setProperty("--panel-width", value + "px");
+      panel.classList.add("custom-width");
+    } else {
+      group.style.setProperty(variable, value + "px");
+    }
+    grip.setAttribute("aria-valuenow", value);
+  }
+  if (Number.isFinite(layout[key]) && !(panelId === "mapPanel" && height)
+      && (height || (!top && !sidebarWidth) || matchMedia("(min-width:1121px)").matches)) {
+    apply(layout[key]);
+  }
+  let drag;
+  const coordinate = event => height ? event.clientY : event.clientX;
+  grip.onpointerdown = event => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    drag = {start:coordinate(event), size:panel.getBoundingClientRect()[axis]};
+    grip.setPointerCapture(event.pointerId);
+  };
+  grip.onpointermove = event => {
+    if (drag) apply(drag.size + sign * (coordinate(event) - drag.start));
+  };
+  grip.onpointerup = grip.onpointercancel = grip.onlostpointercapture = () => {
+    if (drag) saveLayout();
+    drag = null;
+  };
+  grip.onkeydown = event => {
+    const delta = event.key === (height ? "ArrowDown" : "ArrowRight") ? 1 :
+      event.key === (height ? "ArrowUp" : "ArrowLeft") ? -1 : 0;
+    if (delta) {
+      event.preventDefault();
+      apply(panel.getBoundingClientRect()[axis] + sign * delta * 16);
+      saveLayout();
+    }
+  };
+}
+resizeGrip("robotPanel", "width");
+resizeGrip("viewPanel", "width");
+resizeGrip("activityPanel", "width", undefined, -1);
+resizeGrip("telemetryPanel", "width", "--telemetry-width");
+for (const id of ["viewPanel", "activityPanel", "mapPanel", "telemetryPanel", "controlsPanel"]) {
+  resizeGrip(id, "height");
+}
+if (Number.isFinite(layout["sidebar-height"])) {
+  sidebar.style.setProperty("--sidebar-height", layout["sidebar-height"] + "px");
+}
+if (Number.isFinite(layout["robotPanel-height"])) resizeSidebarSplit(layout["robotPanel-height"]);
+byId("resetLayout").onclick = () => {
+  localStorage.removeItem(layoutKey);
+  location.reload();
+};
+async function command(action, details = {}) {
+  if (offlineMode && action !== "oem") {
+    if (action === "view_camera") preview.move(details.mode, details.x, details.y);
+    if (action === "overview") preview.reset();
+    return;
+  }
+  try {
+    const response = await fetch("/command", {method:"POST", headers:{
+      "Content-Type":"application/json", "X-Operator-Token":"__OPERATOR_TOKEN__"
+    }, body:JSON.stringify({action, ...details})});
+    if (!response.ok) throw new Error();
+  } catch { byId("connection").textContent = "명령 전달 실패"; }
+}
+document.querySelectorAll("[data-action]").forEach(button => {
+  button.onclick = () => {
+    if (["pick_door","remove_scanned","person","agv","place_dock"].includes(button.dataset.action)) byId("mode").value = "waypoint";
+    command(button.dataset.action);
+  };
+});
+document.querySelectorAll("[data-toggle]").forEach(input => {
+  input.onchange = () => command("toggle", {name:input.dataset.toggle,enabled:input.checked});
+});
+byId("followOrbit").onchange = () => command("orbit", {angle:Number(byId("followOrbit").value)});
+byId("zoomIn").onclick = () => command("zoom", {x:.5,y:.5,delta:1});
+byId("zoomOut").onclick = () => command("zoom", {x:.5,y:.5,delta:-1});
+byId("repeatRoute").onclick = () => command("repeat", {rounds:Number(byId("repeatRounds").value)});
+byId("placeObstacle").onclick = () => {
+  byId("mode").value = "waypoint";
+  command("obstacle", {shape:byId("obstacleShape").value});
+};
+let currentState = {}, settingsSignature = "";
+function editHeading(angle) {
+  if (!byId("headingWaypoint").value) return;
+  command("heading", {index:Number(byId("headingWaypoint").value),angle,revision:currentState.revision});
+}
+byId("headingApply").onclick = () => {
+  if (byId("headingAngle").value) editHeading(Number(byId("headingAngle").value));
+};
+byId("headingAuto").onclick = () => editHeading(null);
+byId("headingWaypoint").onchange = () => {
+  const row = currentState.rows?.find(item => item.index === Number(byId("headingWaypoint").value));
+  byId("headingAngle").value = row?.heading ?? "";
+};
+byId("settingsDefaults").onclick = () => {
+  for (const input of byId("settingsFields").querySelectorAll("input")) input.value = currentState.tools.fields[input.name][1];
+};
+byId("settingsSave").onclick = () => {
+  const values = Object.fromEntries(Array.from(byId("settingsFields").querySelectorAll("input"))
+    .filter(input => input.value !== "").map(input => [input.name,Number(input.value)]));
+  command("settings", {values});
+};
+function stopJog() {
+  if (jogTimer === undefined) return;
+  clearInterval(jogTimer);
+  jogTimer = undefined;
+  command("jog_stop");
+}
+document.querySelectorAll("[data-jog]").forEach(button => {
+  button.onpointerdown = event => {
+    if (event.button !== 0) return;
+    stopJog();
+    button.setPointerCapture(event.pointerId);
+    const send = () => command("jog", {direction:button.dataset.jog});
+    send();
+    jogTimer = setInterval(send, 140);
+  };
+  button.onpointerup = button.onpointercancel = button.onlostpointercapture = stopJog;
+});
+window.addEventListener("blur", stopJog);
+document.addEventListener("visibilitychange", () => { if (document.hidden) stopJog(); });
+const panControl = byId("pan"), tiltControl = byId("tilt");
+function movePayload() {
+  command("pan_tilt", {pan:Number(panControl.value),tilt:Number(tiltControl.value)});
+}
+panControl.onchange = tiltControl.onchange = movePayload;
+byId("centerPayload").onclick = () => {
+  panControl.value = tiltControl.value = 0;
+  movePayload();
+};
+const surface = byId("viewportSurface");
+let cameraDrag, cameraTimer;
+function flushCamera() {
+  clearTimeout(cameraTimer);
+  cameraTimer = undefined;
+  if (!cameraDrag || (!cameraDrag.dx && !cameraDrag.dy)) return;
+  const clamp = value => Math.min(1, Math.max(-1, value));
+  command("view_camera", {mode:cameraDrag.mode, x:clamp(cameraDrag.dx), y:clamp(cameraDrag.dy)});
+  cameraDrag.dx = cameraDrag.dy = 0;
+}
+surface.oncontextmenu = event => event.preventDefault();
+surface.onpointerdown = event => {
+  if (![0, 1, 2].includes(event.button)) return;
+  event.preventDefault();
+  cameraDrag = {x:event.clientX, y:event.clientY, dx:0, dy:0,
+                mode:event.button === 0 && !event.shiftKey ? "orbit" : "pan"};
+  surface.setPointerCapture(event.pointerId);
+  surface.classList.add("dragging");
+};
+surface.onpointermove = event => {
+  if (!cameraDrag) return;
+  cameraDrag.dx += (event.clientX - cameraDrag.x) / surface.clientWidth;
+  cameraDrag.dy += (event.clientY - cameraDrag.y) / surface.clientHeight;
+  cameraDrag.x = event.clientX;
+  cameraDrag.y = event.clientY;
+  if (cameraTimer === undefined) cameraTimer = setTimeout(flushCamera, 65);
+};
+surface.onpointerup = surface.onpointercancel = surface.onlostpointercapture = () => {
+  flushCamera();
+  cameraDrag = null;
+  surface.classList.remove("dragging");
+};
+surface.addEventListener("wheel", event => {
+  event.preventDefault();
+  if (event.deltaY) command("view_camera", {mode:"zoom", x:0, y:event.deltaY > 0 ? .14 : -.14});
+}, {passive:false});
+function point(event) {
+  const rect = map.getBoundingClientRect();
+  return {x:(event.clientX-rect.left)/rect.width,y:(event.clientY-rect.top)/rect.height};
+}
+let poseMode, poseDrag, skipMapClick = false;
+function setPoseMode(mode) {
+  poseMode = mode;
+  poseDrag = null;
+  byId("poseArrow").style.display = "none";
+  byId("poseHint").hidden = !mode;
+  byId("poseHint").textContent = mode === "dock_pose"
+    ? "도크에 정차할 위치에서 로봇 앞쪽으로 드래그하세요. Esc로 취소합니다."
+    : "로봇을 놓을 위치에서 정면 방향으로 드래그하세요. Esc로 취소합니다.";
+}
+byId("setPose").onclick = () => setPoseMode(poseMode === "start_pose" ? null : "start_pose");
+byId("moveDock").onclick = () => setPoseMode(poseMode === "dock_pose" ? null : "dock_pose");
+byId("mode").addEventListener("change", () => setPoseMode(null));
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape" && poseMode) setPoseMode(null);
+});
+function drawPoseArrow(from, to) {
+  const rect = map.getBoundingClientRect(), wrapper = map.parentElement.getBoundingClientRect();
+  const line = byId("poseLine");
+  for (const [suffix, point] of [[1,from],[2,to]]) {
+    line.setAttribute("x" + suffix, rect.left - wrapper.left + point.x * rect.width);
+    line.setAttribute("y" + suffix, rect.top - wrapper.top + point.y * rect.height);
+  }
+  byId("poseArrow").style.display = "block";
+}
+function clippedPoint(event) {
+  const {x,y} = point(event), clamp = value => Math.min(1, Math.max(0, value));
+  return {x:clamp(x), y:clamp(y)};
+}
+map.onclick = event => {
+  if (!skipMapClick && !poseMode) command(byId("mode").value, point(event));
+};
+map.addEventListener("wheel", event => {
+  event.preventDefault();
+  if (poseDrag) return;
+  command("zoom", {...point(event), delta:event.deltaY < 0 ? 1 : -1});
+}, {passive:false});
+map.oncontextmenu = event => event.preventDefault();
+map.onpointerdown = event => {
+  skipMapClick = event.button !== 0 || !!poseMode;
+  if (event.button === 0 && poseMode) {
+    event.preventDefault();
+    poseDrag = {pointer:event.pointerId, from:clippedPoint(event)};
+    map.setPointerCapture(event.pointerId);
+    drawPoseArrow(poseDrag.from, poseDrag.from);
+  } else if (!poseDrag && (event.button === 1 || event.button === 2)) {
+    event.preventDefault();
+    pan = point(event);
+    map.setPointerCapture(event.pointerId);
+  }
+};
+map.onpointermove = event => {
+  if (poseDrag?.pointer === event.pointerId) drawPoseArrow(poseDrag.from, clippedPoint(event));
+};
+map.onpointerup = event => {
+  if (poseDrag?.pointer === event.pointerId) {
+    const from = poseDrag.from, to = clippedPoint(event);
+    const rect = map.getBoundingClientRect();
+    poseDrag = null;
+    byId("poseArrow").style.display = "none";
+    if (Math.hypot((to.x-from.x)*rect.width,(to.y-from.y)*rect.height) >= 8) {
+      command(poseMode, {position:[from.x,from.y], direction:[to.x,to.y]});
+      setPoseMode(null);
+    }
+    return;
+  }
+  if (!pan) return;
+  const end = point(event);
+  command("pan", {x:end.x-pan.x,y:end.y-pan.y});
+  pan = null;
+};
+map.onpointercancel = map.onlostpointercapture = () => {
+  pan = null;
+  poseDrag = null;
+  byId("poseArrow").style.display = "none";
+};
+function render(state) {
+  currentState = state;
+  const offline = !!state.offline;
+  if (offlineMode !== offline) {
+    offlineMode = offline;
+    byId("frame").hidden = true;
+    byId("placeholder").hidden = false;
+    byId("placeholder").textContent = offline ? "3D 지도 미리보기 로딩 중" : "Isaac Sim 화면 연결 중";
+    if (offline) preview.show();
+    else preview.hide();
+  }
+  byId("modeStatus").textContent = offline ? "오프라인 지도" : "Isaac Sim 시뮬레이션";
+  byId("connection").textContent = offline ? "주행 미연결" : state.ready ? "지도 연결" : "지도 대기";
+  byId("robot").textContent = state.robot || "";
+  byId("status").textContent = offline ? "가우시안 스캔에서 추출한 3D 점군 · 지도 탐색 가능" : state.status || "";
+  byId("operation").textContent = offline ? "오프라인" : state.active ? "자율 주행" : state.jogging ? "수동 조작" : "대기";
+  byId("selectedCount").textContent = (state.rows || []).filter(row => row.selected && row.number).length;
+  if (state.pose && state.motion) {
+    byId("linear").textContent = state.motion[0].toFixed(2) + " m/s";
+    byId("angular").textContent = state.motion[1].toFixed(2) + " rad/s";
+    byId("position").textContent = state.pose[0].toFixed(2) + ", " + state.pose[1].toFixed(2) + " m";
+    byId("heading").textContent = state.pose[2].toFixed(1) + "°";
+    byId("hits").textContent = state.lidar_hits;
+  } else {
+    for (const field of ["linear","angular","position","heading","hits"]) byId(field).textContent = "—";
+  }
+  document.querySelectorAll("[data-jog]").forEach(button => { button.disabled = offline || !!state.active; });
+  document.querySelectorAll("[data-action]").forEach(button => {
+    button.disabled = offline && button.dataset.action !== "overview";
+  });
+  byId("mode").disabled = offline;
+  byId("setPose").disabled = offline || !!state.active || !!state.jogging;
+  byId("dockControls").hidden = !state.dock;
+  byId("moveDock").disabled = byId("setPose").disabled || !["ready","blocked"].includes(state.dock?.state);
+  if ((poseMode === "start_pose" && byId("setPose").disabled) ||
+      (poseMode === "dock_pose" && byId("moveDock").disabled)) setPoseMode(null);
+  if (state.dock) {
+    const labels = {ready:"대기", returning:"충전 도크 복귀 중", docking:"정렬 및 도킹 중",
+                    seating:"차체를 내려 충전대에 밀착 중", charging:"충전 중", full:"충전 완료",
+                    standing_up:"이탈 전 일어나는 중", undocking:"도크 이탈 중", blocked:"도킹 정지"};
+    byId("dockStatus").textContent = labels[state.dock.state] + " · 배터리 "
+      + Math.round(state.dock.battery * 100) + "% (시뮬레이션)";
+    document.querySelector('[data-action="leave_dock"]').disabled = !["charging","full"].includes(state.dock.state);
+    document.querySelector('[data-action="return_dock"]').disabled = !["ready","blocked"].includes(state.dock.state);
+  }
+  byId("liveTools").disabled = !state.tools;
+  if (state.tools) {
+    document.querySelectorAll("[data-toggle]").forEach(input => {
+      const value = state.tools[input.dataset.toggle];
+      input.disabled = value === null;
+      input.checked = value === true;
+    });
+    if (document.activeElement !== byId("followOrbit")) byId("followOrbit").value = state.tools.orbit;
+    byId("trafficToggle").textContent = state.tools.traffic ? "이동 객체 일시정지" : "이동 객체 재개";
+    const settings = JSON.stringify(state.tools.settings);
+    if (settings !== settingsSignature) {
+      settingsSignature = settings;
+      byId("settingsFields").replaceChildren(...Object.entries(state.tools.fields).map(([key, field]) => {
+        const label = document.createElement("label");
+        const input = document.createElement("input");
+        label.textContent = field[0];
+        input.type = "number"; input.name = key; input.min = field[2]; input.max = field[3];
+        input.step = "any"; input.value = state.tools.settings[key];
+        label.append(input);
+        return label;
+      }));
+    }
+  }
+  const events = state.events || [];
+  const nextEvents = JSON.stringify(events);
+  if (nextEvents !== eventSignature) {
+    eventSignature = nextEvents;
+    byId("eventCount").textContent = events.length;
+    byId("events").replaceChildren(...events.map(event => {
+      const row = document.createElement("li");
+      const stamp = document.createElement("time"), text = document.createElement("span");
+      stamp.textContent = event.time;
+      text.textContent = event.text;
+      row.append(stamp, text);
+      return row;
+    }));
+  }
+  byId("payload").hidden = !state.camera;
+  if (state.camera) {
+    if (document.activeElement !== panControl) panControl.value = state.camera.panTarget;
+    if (document.activeElement !== tiltControl) tiltControl.value = state.camera.tiltTarget;
+    byId("angles").textContent = state.camera.pan + "° / " + state.camera.tilt + "°";
+  }
+  const next = JSON.stringify([state.active,state.rows]);
+  if (next === signature) return;
+  signature = next;
+  const selector = byId("headingWaypoint"), selected = selector.value;
+  const regular = (state.rows || []).filter(row => row.number);
+  selector.replaceChildren(...regular.map(row => new Option("웨이포인트 " + row.number, row.index)));
+  if (regular.some(row => row.index.toString() === selected)) selector.value = selected;
+  selector.onchange();
+  list.replaceChildren();
+  if (!state.rows?.length) list.textContent = "지도에서 웨이포인트를 추가하세요.";
+  for (const row of state.rows || []) {
+    const label = document.createElement("label"), check = document.createElement("input");
+    check.type = "checkbox";
+    check.checked = row.selected;
+    check.disabled = state.active;
+    check.onchange = () => command("select", {index:row.index,selected:check.checked,revision:state.revision});
+    const title = document.createElement("span"), location = document.createElement("small");
+    title.textContent = row.number ? row.number + ". " + row.name : row.name;
+    location.textContent = row.x.toFixed(2) + ", " + row.y.toFixed(2);
+    label.append(check,title,location);
+    list.append(label);
+  }
+}
+async function refreshImage(id, route) {
+  const response = await fetch(route);
+  if (!response.ok) return;
+  const img = byId(id), previous = img.src;
+  img.src = URL.createObjectURL(await response.blob());
+  img.hidden = false;
+  if (previous.startsWith("blob:")) URL.revokeObjectURL(previous);
+}
+let frameTag = null;
+async function pollVideo() {
+  const started = performance.now();
+  if (offlineMode === false && !document.hidden) {
+    try {
+      const response = await fetch("/frame", {
+        cache:"no-store", headers:frameTag ? {"If-None-Match":frameTag} : {},
+        signal:AbortSignal.timeout(1800)
+      });
+      if (response.ok && offlineMode === false) {
+        const next = URL.createObjectURL(await response.blob());
+        const image = byId("frame"), previous = image.src;
+        image.src = next;
+        image.hidden = false;
+        byId("placeholder").hidden = true;
+        frameTag = response.headers.get("ETag");
+        if (previous.startsWith("blob:")) URL.revokeObjectURL(previous);
+      }
+    } catch {}
+  } else {
+    frameTag = null;
+  }
+  setTimeout(pollVideo, Math.max(0, (offlineMode === false && !document.hidden ? 65 : 300)
+    - (performance.now() - started)));
+}
+async function poll() {
+  try {
+    const response = await fetch("/state");
+    if (response.ok) render(await response.json());
+    await refreshImage("map","/map");
+  } catch { byId("connection").textContent = "Isaac Sim 연결 끊김"; }
+  setTimeout(poll, 320);
+}
+const oemButtons = [];
+for (const [title, actions] of [
+  ["주행 모드", {manual:"수동", navigation:"내비게이션", assist:"보조"}],
+  ["보행 모드", {flat:"평지", stairs:"계단"}],
+  ["자세", {stand:"기립", rl_control:"운동 제어", lie_down:"엎드리기", damping:"댐핑", release_damping:"댐핑 해제"}],
+  ["충전", {charge_start:"자동 도킹", charge_finish:"충전 종료 및 이탈", charge_cancel:"진입 취소",
+    charge_stop_exit:"이탈 정지", charge_reset:"충전 오류 해제"}],
+  ["조명", {front_on:"전방 켜기", front_off:"전방 끄기", rear_on:"후방 켜기", rear_off:"후방 끄기"}],
+]) {
+  const label = document.createElement("h3"), row = document.createElement("div");
+  label.textContent = title;
+  row.className = "tool-row";
+  for (const [name, text] of Object.entries(actions)) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = text;
+    button.disabled = true;
+    button.onclick = () => {
+      if (name === "charge_start" && !window.confirm("로봇이 도크를 향해 약 1 m 앞에 정지했나요? 확인하면 실기 자동 도킹을 요청합니다.")) return;
+      command("oem", {command:name});
+    };
+    oemButtons.push([name, button]);
+    row.append(button);
+  }
+  byId("oemControls").append(label, row);
+}
+async function pollOem() {
+  let state = {};
+  try {
+    const response = await fetch("/oem");
+    if (response.ok) state = await response.json();
+  } catch {}
+  const basic = state.basic || {};
+  const charge = {0:"대기", 1:"진입 중", 2:"충전 중", 3:"이탈 중", 4:"오류", 5:"도크에 정차 · 충전 안 함", 4096:"오류"};
+  const mode = {0:"수동", 1:"내비게이션", 2:"보조"};
+  const gait = {4097:"평지", 4099:"계단"};
+  byId("oemStatus").textContent = state.connected
+    ? [state.controls ? "실기 제어 연결" : "실기 모니터링", "충전 " + (charge[basic.Charge] ?? basic.Charge ?? "—"),
+        "운용 " + (mode[basic.ControlUsageMode] ?? basic.ControlUsageMode ?? "—"),
+        "보행 " + (gait[basic.Gait] ?? basic.Gait ?? "—"), state.result].filter(Boolean).join(" · ")
+    : "제조사 SDK 연결 대기";
+  const controller = state.ros_controller || {};
+  byId("oemRosStatus").hidden = !controller.state;
+  byId("oemRosStatus").textContent = controller.state
+    ? ["ROS 2 제어기", controller.state, controller.source,
+        controller.timed_out ? "속도 명령 시간 초과" : ""].filter(Boolean).join(" · ") : "";
+  for (const [name, button] of oemButtons) button.disabled = !state.allowed?.includes(name);
+  setTimeout(pollOem, 500);
+}
+poll();
+pollVideo();
+pollOem();
+</script></body></html>

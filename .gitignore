@@ -2,6 +2,7 @@
 .ros-config/
 .tools/
 .vendor/
+/nav-traces/
 __pycache__/
 *.log
 drive_settings.json

@@ -66,7 +66,17 @@ def oriented_maps(mesh, dimensions, padding=.033):
 
 
 def footprint_maps(support, occupied, dimensions, padding=.033):
-    from scipy.ndimage import binary_dilation
+    try:
+        from scipy.ndimage import binary_dilation
+    except ModuleNotFoundError:
+        def binary_dilation(occupied, structure, border_value):
+            dx, dy = np.array(structure.shape) // 2
+            rows, columns = occupied.shape
+            padded = np.pad(occupied, ((dx, dx), (dy, dy)), constant_values=border_value)
+            result = np.zeros_like(occupied)
+            for i, j in np.argwhere(structure):
+                result |= padded[i:i+rows, j:j+columns]
+            return result
 
     half = np.maximum(-np.array(dimensions["min"][:2]), dimensions["max"][:2]) + padding
     radius = int(np.ceil(np.linalg.norm(half) / SIZE))

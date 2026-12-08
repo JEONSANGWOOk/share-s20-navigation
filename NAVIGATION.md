@@ -34,3 +34,21 @@ SHARE S20 스캔을 Isaac Sim에서 표시하고, Windows ROS 2 Jazzy의 SLAM To
 Isaac Sim에서 2.3m 직선과 도착 후 제자리 회전, 측면 8cm 교란 후 중심선 복귀, 복도 코너 재계획과 목표 도착, 지정된 문 통과를 확인했습니다. 복도 테스트의 활성 경로에서 최대 4.17m 연속 직선이 측정됐습니다. 추가 장애물 시험에서는 우회 성공 사례와 후진 복구 제한 시간으로 중단된 사례가 모두 있었습니다.
 
 실제 로봇 연결은 [공통 로봇 연결 및 운영](ROBOT-CONNECTION.md)을 참고하세요. 위 수치와 검증 결과는 Isaac Sim 실행에 해당합니다.
+
+## ROS 2 주행 기록
+
+시뮬레이터를 시작하면 프로젝트의 `nav-traces/ros2.jsonl`과 `nav-traces/isaac.jsonl`에 기록이 추가됩니다. 기존 `nav2.log`에는 Nav2와 SLAM 프로세스의 콘솔 로그가 들어갑니다. JSONL은 한 줄이 한 이벤트입니다. 두 파일에서 같은 `route_id`를 찾으면 RViz 목표 입력부터 경로·단계 선택, 제어, 최종 결과를 시간순으로 볼 수 있습니다. 시작 전 센서 데이터처럼 특정 목표와 연결되지 않은 기록의 `route_id`는 비어 있습니다.
+
+| 이벤트 | 확인할 내용 |
+| --- | --- |
+| `topic_received`, `topic_published` | 목표·초기 자세·속도 명령 수신과 `/scan`, `/odom`, `/tf`, `/s20/nav_map`, `/s20/active_path` 등 발행 요약 |
+| `action_requested`, `action_acknowledged`, `action_result` | Nav2 액션 이름과 목표, 플래너·컨트롤러, 목표 수락 여부, 상태 및 오류 코드. 취소는 `action_cancel_requested`와 `action_cancel_result`에 기록 |
+| `service_requested`, `service_result` | 경로 유효성 검사, SLAM 리셋, Nav2 활성화 및 파라미터 변경 요청과 응답 |
+| `route_stage_selected`, `decision`, `door_geometry` | 선택한 단계, 지도에서 직선이 가능한지, 문 정렬 중 거리·횡방향 오차·방향 오차 |
+| `velocity_decision`, `motion_applied`, `route_result` | 라이다 거리와 감속·정지 기준, 입력·출력 속도, 물리 계산 결과, 최종 성공 여부 |
+
+속도와 위치는 보통 0.5초 간격, 스캔·지도는 1초 간격으로 요약합니다. ROS 메시지 전체를 재생하는 rosbag 형식과는 별개입니다. 로그 파일은 8MB 단위로 순환하며 이전 파일 네 개를 보관합니다. 다른 위치를 쓰려면 두 프로세스를 시작하기 전에 `$env:S20_TRACE_DIR`을 지정합니다.
+
+```powershell
+Get-Content .\nav-traces\ros2.jsonl -Tail 30 -Wait
+```

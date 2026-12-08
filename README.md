@@ -1,8 +1,10 @@
 # SHARE S20 Navigation
 
-SHARE S20 가우시안 스플래팅 장면에서 MoMa를 주행시키는 Isaac Sim 프로젝트입니다. Windows의 ROS 2 Jazzy, SLAM Toolbox, Nav2와 연결합니다.
+SHARE S20 가우시안 스플래팅 장면에서 MoMa와 DEEP Robotics Lynx M20을 주행시키는 Isaac Sim 프로젝트입니다. Windows의 ROS 2 Jazzy, SLAM Toolbox, Nav2와 연결합니다.
 
 [주행 개발 보고서 PowerPoint](docs/S20-Navigation-Development-Report.pptx)에서 SHARE S20 스캔과 가우시안 자산 변환, Isaac Sim과 ROS 2 연동, SLAM·Nav2 주행 흐름, 예제 화면과 시험 결과를 볼 수 있습니다.
+
+[2026년 12월 8일 개발 진행 보고서 PowerPoint](docs/S20-Development-Progress-2026-12-08.pptx)에는 M20과 MoMa의 주행 분리, 물리·자세 제어, 앞뒤 3D LiDAR, 문 통과 알고리즘, 웹 관제, 도킹 SDK와 재현 결과를 정리했습니다.
 
 ## 실행
 
@@ -21,6 +23,12 @@ git lfs pull
 첫 실행 시 Pixi가 잠금 파일에 지정된 ROS 2 패키지를 설치합니다. `Start-S20-Navigation.bat`은 Isaac Sim에서 로컬 경로 계획을 실행하는 시작 파일입니다.
 
 ROS 2 Jazzy, Nav2, SLAM Toolbox, Zenoh, RViz2는 프로젝트의 Pixi 환경에 설치됩니다. 기존 설치를 업데이트하려면 `git pull`과 `git lfs pull`을 실행한 뒤 시뮬레이터와 RViz2를 다시 시작하세요. [최종 주행 알고리즘과 시험 방법](NAVIGATION.md)
+
+MoMa와 DEEP Robotics Lynx M20은 시작할 때 선택할 수 있습니다. 아래 명령에서 `select`는 선택 메뉴를 열고, `moma` 또는 `m20`을 지정하면 해당 모델로 바로 실행합니다. [M20 설치와 미션 사용법](M20.md)
+
+```powershell
+.\Start-S20-SLAM-Nav2.bat select
+```
 
 ## 조작
 

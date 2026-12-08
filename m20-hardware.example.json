@@ -1,0 +1,15 @@
+{
+  "ros_domain_id": 38,
+  "rmw_implementation": "rmw_fastrtps_cpp",
+  "scan_topic": "/m20/scan",
+  "odom_topic": "/m20/odom",
+  "base_frame": "base_link",
+  "odom_frame": "odom",
+  "command_topic": "/rl_deploy/cmd_vel",
+  "command_type": "Twist",
+  "urdf_file": ".vendor/m20/M20_urdf/urdf/M20.urdf",
+  "length_m": 0.88,
+  "width_m": 0.52,
+  "max_linear_mps": 0.10,
+  "max_angular_radps": 0.25
+}

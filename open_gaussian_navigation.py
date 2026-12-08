@@ -1,5 +1,7 @@
 """Interactive SHARE S20 Gaussian scene and mesh-based route planner."""
 import base64
+import ctypes
+import io
 import json
 import math
 import os
@@ -10,11 +12,21 @@ import traceback
 import uuid
 import zlib
 from pathlib import Path
+from queue import Empty
+from concurrent.futures import ThreadPoolExecutor
 
 from isaacsim import SimulationApp
+import robot_profile
+from navigation_trace import NavigationTrace
 
 ROOT = Path(__file__).parent
-app = SimulationApp({"headless": False, "renderer": "RaytracedLighting"})
+app = SimulationApp({
+    "headless": False, "renderer": "RaytracedLighting",
+    "width": 0, "height": 0, "window_width": 1920, "window_height": 1080,
+})
+web_panel = None
+web_encoder = None
+sim_trace = None
 
 try:
     import numpy as np
@@ -52,11 +64,46 @@ try:
     center = bounds.GetMidpoint()
     span = max(bounds.GetSize()[0], bounds.GetSize()[1])
     viewport = get_active_viewport()
+    viewport.resolution_scale = 1.0
     timeline = omni.timeline.get_timeline_interface()
     grid = np.load(ROOT / "drivable.npy")
     components = np.load(ROOT / "drivable_components.npy")
-    oriented = np.load(ROOT / "oriented.npy")
-    narrow_oriented = np.load(ROOT / "oriented_narrow.npy")
+    robot_profile.prepare_selected_robot()
+    model_name = "M20" if robot_profile.robot_name() == "m20" else "MoMa"
+    dynamics = None
+    pan_tilt = None
+    dock = None
+    dock_route = None
+    dock_pick = False
+    dock_anchor = None
+    balance_stop_message = "M20 stopped: unstable body tilt. Set 2D Pose on clear floor before driving."
+    body_frames = {}
+    adaptive_gait = None
+    compact_stance = None
+    lidar_3d = None
+    lidar_cloud = np.empty((0, 3), dtype=np.float32)
+    lidar_cloud_at = -math.inf
+    if model_name == "M20":
+        from m20_dynamics import M20Dynamics
+        from charging_dock import ChargingDock, DOCK_BODY_OFFSET, DOCK_SIZE, REFLECTOR_HEIGHT, REFLECTOR_RADIUS, STAGING_DISTANCE
+        from plan_route import clear_straight_segment
+
+        dynamics = M20Dynamics()
+        dock = ChargingDock()
+        if os.environ.get("S20_SLAM_NAV") == "1":
+            from m20_lidar import M20Lidar, mesh_arrays
+
+            try:
+                lidar_3d = M20Lidar(*mesh_arrays(scan))
+                print("M20 LiDAR ready: front/rear hemispheres, 360 x 90 degrees.", flush=True)
+            except (RuntimeError, ValueError) as error:
+                print(f"M20 3D LiDAR unavailable: {error}", flush=True)
+    oriented, narrow_oriented = robot_profile.navigation_footprints()
+    if model_name == "M20":
+        from scipy.ndimage import label
+
+        grid = np.any(oriented, axis=0)
+        components, _ = label(grid)
     known_door = ([4.34, -3.69], [6.90, -3.69])
     known_door_components = None
     occupied = np.load(ROOT / "lidar_obstacles.npy")
@@ -83,8 +130,11 @@ try:
     next_target = 0
     cells = np.argwhere(grid)
     seed = json.loads((ROOT / "route.json").read_text())["points"]
-    camera = "/OmniverseKit_Persp"
+    camera = "/World/S20NavigationCamera"
     ros_mode = os.environ.get("S20_SLAM_NAV") == "1"
+    if ros_mode:
+        sim_trace = NavigationTrace("isaac", model_name)
+        sim_trace.emit("session_started", navigation="SLAM/Nav2")
     ros_link = None
     ros_peer = ("127.0.0.1", 47832)
     ros_goal = None
@@ -100,12 +150,16 @@ try:
     ros_reset_pose = None
     ros_map = None
     ros_command = (0., 0.)
+    ros_door_passage = False
     ros_turn_heading = None
     ros_command_at = -1.
     jog_held = False
     jog_velocity = (0., 0.)
     jog_actual = np.zeros(2)
     jog_heading = None
+    web_jog = None
+    web_jog_deadline = 0.
+    web_motion = (0., 0.)
     nav_enabled = False
     ros_tick_at = time.monotonic()
     telemetry_at = ros_tick_at
@@ -125,6 +179,10 @@ try:
     waypoint_labels_3d = []
     waypoint_label_transform = None
     waypoint_headings = {}
+    landmark_cache = {}
+    waypoint_landmarks = {}
+    excluded_waypoints = set()
+    waypoint_list_signature = None
     door_segments = {}
     door_pick = 0
     pick_start = False
@@ -135,10 +193,43 @@ try:
     map_pan = None
     map_view_mode = False
     map_view_point = None
+    view_target = None
 
     def view(eye, target):
+        global view_target
+        view_target = np.asarray(target, dtype=float)
         viewport.camera_path = camera
         ViewportManager.set_camera_view(camera=camera, eye=list(eye), target=list(target))
+
+    def move_view_camera(mode, dx, dy):
+        path = str(viewport.camera_path)
+        prim = stage.GetPrimAtPath(path)
+        if not prim:
+            return
+        matrix = UsdGeom.XformCache().GetLocalToWorldTransform(prim)
+        eye = np.asarray(matrix.ExtractTranslation())
+        forward = np.asarray(matrix.TransformDir(Gf.Vec3d(0., 0., -1.)))
+        forward /= np.linalg.norm(forward)
+        distance = 2.35
+        if path == camera and view_target is not None:
+            distance = max(.30, float(np.dot(view_target - eye, forward)))
+        target = eye + distance * forward
+        if mode == "orbit":
+            offset = eye - target
+            azimuth = math.atan2(offset[1], offset[0]) - dx * 4.5
+            elevation = math.asin(np.clip(offset[2] / distance, -1., 1.)) + dy * 4.
+            elevation = np.clip(elevation, -1.52, 1.52)
+            eye = target + distance * np.array([math.cos(elevation) * math.cos(azimuth),
+                                                math.cos(elevation) * math.sin(azimuth), math.sin(elevation)])
+        elif mode == "pan":
+            right = np.asarray(matrix.TransformDir(Gf.Vec3d(1., 0., 0.)))
+            up = np.asarray(matrix.TransformDir(Gf.Vec3d(0., 1., 0.)))
+            offset = distance * (-dx * right + dy * up)
+            eye, target = eye + offset, target + offset
+        else:
+            distance = float(np.clip(distance * math.exp(dy), .20, 180.))
+            eye = target - distance * forward
+        view(eye, target)
 
     def full_map():
         view([center[0] + .53 * span, center[1] - .7 * span, center[2] + 1.3 * span], center)
@@ -227,6 +318,13 @@ try:
         return root
 
     with Usd.EditContext(stage, stage.GetSessionLayer()):
+        perspective = UsdGeom.Camera.Get(stage, "/OmniverseKit_Persp")
+        navigation_camera = UsdGeom.Camera.Define(stage, camera)
+        if perspective:
+            for name in ("focalLength", "horizontalAperture", "verticalAperture", "clippingRange"):
+                value = perspective.GetPrim().GetAttribute(name).Get()
+                if value is not None:
+                    navigation_camera.GetPrim().GetAttribute(name).Set(value)
         gaussians = stage.DefinePrim("/World/GaussianScan", "Xform")
         gaussians.GetReferences().AddReference(str(ROOT / "S20_epoch20_gaussians.usdc"))
         # The referenced default prim is itself the typed particle field.
@@ -239,8 +337,49 @@ try:
         UsdGeom.Xformable(light).AddRotateXYZOp().Set(Gf.Vec3f(27, -23, -35))
         for name in ("Chassis", "Sensor", "LeftWheel", "RightWheel"):
             UsdGeom.Imageable(stage.GetPrimAtPath("/World/Robot/" + name)).MakeInvisible()
-        moma = stage.DefinePrim("/World/Robot/MoMa", "Xform")
-        moma.GetReferences().AddReference(str(ROOT / "MoMa.usdc"))
+        if model_name == "M20":
+            from pxr import Tf
+            from m20_payload import PanTiltCamera, product_colors
+
+            for index, (name, path, _) in enumerate(robot_profile.m20_visuals()):
+                root = f"/World/Robot/M20/{Tf.MakeValidIdentifier(name)}"
+                frame = UsdGeom.Xform.Define(stage, root)
+                body_frames[name] = (frame.AddTranslateOp(), frame.AddOrientOp())
+                mesh = UsdGeom.Mesh.Define(stage, f"{root}/Visual{index}")
+                triangles = robot_profile.stl_triangles(path)
+                vertices, faces = np.unique(triangles, axis=0, return_inverse=True)
+                mesh.CreatePointsAttr(Vt.Vec3fArray.FromNumpy(vertices.astype(np.float32)))
+                mesh.CreateFaceVertexCountsAttr([3] * (len(triangles) // 3))
+                mesh.CreateFaceVertexIndicesAttr(Vt.IntArray.FromNumpy(faces.astype(np.int32)))
+                mesh.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
+                mesh.CreateDisplayColorPrimvar(UsdGeom.Tokens.uniform).Set(
+                    Vt.Vec3fArray.FromNumpy(product_colors(name, triangles))
+                )
+            pan_tilt = PanTiltCamera(stage, "/World/Robot/M20/base_link")
+            mount = UsdGeom.Xform.Define(stage, "/World/M20ChargingDock")
+            dock_translate = mount.AddTranslateOp()
+            dock_rotate = mount.AddRotateZOp()
+            enclosure = UsdGeom.Cube.Define(stage, "/World/M20ChargingDock/Charger")
+            enclosure.CreateSizeAttr(1.)
+            enclosure.AddTranslateOp().Set(Gf.Vec3d(DOCK_BODY_OFFSET, 0., DOCK_SIZE[2] / 2))
+            enclosure.AddScaleOp().Set(Gf.Vec3f(*DOCK_SIZE))
+            enclosure.CreateDisplayColorAttr([Gf.Vec3f(.08, .14, .17)])
+            dock_indicators = []
+            for number, lateral in enumerate((-.045, .045)):
+                lamp = UsdGeom.Cylinder.Define(stage, f"/World/M20ChargingDock/Indicator_{number}")
+                lamp.CreateRadiusAttr(.012)
+                lamp.CreateHeightAttr(.004)
+                lamp.AddTranslateOp().Set(Gf.Vec3d(.31, lateral, DOCK_SIZE[2] + .003))
+                dock_indicators.append(lamp.CreateDisplayColorAttr([Gf.Vec3f(.10, .8, .3)]))
+            for number, lateral in enumerate((-.25, .25)):
+                post = UsdGeom.Cylinder.Define(stage, f"/World/M20ChargingDock/Reflector_{number}")
+                post.CreateRadiusAttr(REFLECTOR_RADIUS)
+                post.CreateHeightAttr(REFLECTOR_HEIGHT)
+                post.AddTranslateOp().Set(Gf.Vec3d(.62, lateral, REFLECTOR_HEIGHT / 2.))
+                post.CreateDisplayColorAttr([Gf.Vec3f(.85, .88, .90)])
+        else:
+            moma = stage.DefinePrim("/World/Robot/MoMa", "Xform")
+            moma.GetReferences().AddReference(str(ROOT / "MoMa.usdc"))
         front_marker = robot_direction_marker("Front", "FRONT", 1., (.04, .9, 1.))
         rear_marker = robot_direction_marker("Rear", "REAR", -1., (1., .45, .05))
         chase = UsdGeom.Camera.Get(stage, "/World/Robot/FollowRobot")
@@ -259,10 +398,39 @@ try:
     def update_lidar_display(pose, hits):
         if not lidar_visible:
             return
-        z = float(floor_height(pose[1], floor_profile)) + .35
-        points = [Gf.Vec3f(float(x), float(y), z) for x, y in hits]
+        if lidar_3d is not None:
+            points = lidar_cloud
+        else:
+            z = float(floor_height(pose[1], floor_profile)) + .35
+            points = np.column_stack((hits, np.full(len(hits), z)))
         with Usd.EditContext(stage, stage.GetSessionLayer()):
-            lidar_points.GetPointsAttr().Set(Vt.Vec3fArray(points))
+            lidar_points.GetPointsAttr().Set(Vt.Vec3fArray.FromNumpy(np.asarray(points, dtype=np.float32)))
+
+    def scan_m20_lidar():
+        global lidar_cloud
+        cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_])
+        paths = [f"/World/TestObstacle_{index}" for index in range(1, len(obstacles) + 1)]
+        paths.extend(f"/World/MovingTraffic/{actor.kind}_{index}" for index, actor in enumerate(traffic.actors, 1))
+        boxes = []
+        for path in paths:
+            prim = stage.GetPrimAtPath(path)
+            if prim:
+                box = cache.ComputeWorldBound(prim).ComputeAlignedRange()
+                if not box.IsEmpty():
+                    boxes.append((tuple(box.GetMin()), tuple(box.GetMax())))
+        position = dynamics.data.xpos[dynamics.base].copy()
+        position[2] += floor_height(position[1], floor_profile)
+        rotation = dynamics.data.xmat[dynamics.base].reshape(3, 3)
+        scans = lidar_3d.scan(position, rotation, boxes=boxes, removed=removed_regions)
+        lidar_cloud = np.vstack([points for _, _, points in scans.values()])
+        for name, (origin, frame, points) in scans.items():
+            quaternion = np.empty(4)
+            dynamics.mj.mju_mat2Quat(quaternion, frame.ravel())
+            local = ((points - origin) @ frame).astype("<f4")
+            send_ros({"type": "lidar_3d", "sensor": name, "origin": origin.tolist(),
+                      "rotation": quaternion.tolist(),
+                      "xyz": base64.b64encode(zlib.compress(local.tobytes(), 1)).decode("ascii")},
+                     peer=(ros_peer[0], ros_peer[1] + 1))
 
     def toggle_lidar_display(model):
         global lidar_visible
@@ -295,7 +463,7 @@ try:
                 heading = segment[-1][2]
                 path.extend(segment if not path else segment[1:])
             except RuntimeError as exc:
-                raise ValueError(f"No MoMa path to waypoint {index}.") from exc
+                raise ValueError(f"No {model_name} path to waypoint {index}.") from exc
         states = np.asarray(path)
         points = ORIGIN + (states[:, :2] + .5) * SIZE
         angles = np.unwrap(HEADING_ANGLES[states[:, 2]])
@@ -332,9 +500,22 @@ try:
     xyz, yaw = robot.GetOrderedXformOps()
 
     def set_pose(pose):
+        if dynamics is not None:
+            dynamics.reset(*pose)
+        show_pose(pose)
+
+    def show_pose(pose):
         with Usd.EditContext(stage, stage.GetSessionLayer()):
             xyz.Set(Gf.Vec3d(pose[0], pose[1], floor_height(pose[1], floor_profile)))
             yaw.Set(math.degrees(pose[2]))
+            if dynamics is not None:
+                for name, position, rotation in dynamics.body_transforms():
+                    translate, orient = body_frames[name]
+                    translate.Set(Gf.Vec3d(*position))
+                    orient.Set(Gf.Quatf(float(rotation[0]), Gf.Vec3f(*rotation[1:])))
+
+    if dynamics is not None:
+        set_pose((*tuple(xyz.Get())[:2], math.radians(yaw.Get())))
 
     def step_drive():
         global drive_started, last_marker_update, last_scan, lidar_hits, pending, next_target
@@ -392,20 +573,45 @@ try:
             print(f"Route unavailable: {exc}", flush=True)
         draw_map()
 
+    def waypoint_numbers():
+        door_points = set(door_segments) | set(door_segments.values())
+        if door_pick == 2 and waypoints:
+            door_points.add(len(waypoints) - 1)
+        return {index: number for number, index in enumerate(
+            (i for i in range(len(waypoints)) if i not in door_points), start=1
+        )}
+
+    def selected_route():
+        order = [i for i in range(len(waypoints)) if i not in excluded_waypoints]
+        indices = {original: index for index, original in enumerate(order)}
+        numbers = waypoint_numbers()
+        return ([waypoints[i].copy() for i in order],
+                {indices[i]: value for i, value in waypoint_headings.items() if i in indices},
+                {indices[i]: indices[j] for i, j in door_segments.items() if i in indices and j in indices},
+                [numbers.get(i) for i in order])
+
     def drive_ros_route(route, headings, doors, labels=None, rviz_goal=False):
         global ros_goal, ros_route_id, resume_goal, pending, nav_enabled
         if ros_mode:
+            if dynamics is not None and dynamics.balance_stopped:
+                status.text = balance_stop_message
+                return False
             if door_pick:
                 status.text = "Finish picking the door entry and exit first."
                 return False
             if ros_reset is not None:
                 status.text = "Wait for the SLAM reset to finish."
                 return False
-            if not route or ros_map is None:
+            if not route:
+                status.text = "Select at least one waypoint to drive."
+                return False
+            if ros_map is None:
                 status.text = "Build a SLAM map with Jog, then pick waypoints."
                 return False
             end_jog()
             jog_actual.fill(0.)
+            if dynamics is not None and not rviz_goal:
+                route, headings, doors = automatic_door_transits(tuple(xyz.Get())[:2], route, headings, doors)
             points = [tuple(xyz.Get())[:2], *route]
             poses = [[*goal, math.atan2(goal[1]-previous[1], goal[0]-previous[0])]
                      for previous, goal in zip(points, points[1:])]
@@ -443,8 +649,12 @@ try:
                 poses.insert(0, [*runup, heading, False, "door_runup"])
             ros_route_id = uuid.uuid4().hex
             ros_goal = {"type": "goals", "id": ros_route_id, "poses": poses,
-                        "waypoint_labels": labels, "narrow": narrow_mode, "drive_settings": driving,
+                        "waypoint_labels": [label for label in labels if label is not None] if labels else None,
+                        "narrow": narrow_mode, "drive_settings": driving,
                         "start_index": 0, "rviz_goal": rviz_goal}
+            sim_trace.emit("route_created", route_id=ros_route_id, source="rviz" if rviz_goal else "simulator",
+                           start_pose=(*tuple(xyz.Get())[:2], math.radians(yaw.Get())), targets=poses,
+                           door_pairs=list(doors.items()), narrow=narrow_mode)
             resume_goal = dict(ros_goal)
             nav_enabled = True
             pending = None
@@ -454,7 +664,7 @@ try:
 
     def launch_repeat_leg():
         global repeat_route
-        route, headings, doors = repeat_route
+        route, headings, doors, labels = repeat_route
         order = list(range(len(route)))
         if repeat_leg % 2:
             order.reverse()
@@ -472,7 +682,7 @@ try:
                 entry, exit = exit, entry
             leg_doors[indices[entry]] = indices[exit]
         if not drive_ros_route([route[i] for i in order], leg_headings, leg_doors,
-                               labels=[i + 1 for i in order]):
+                               labels=[labels[i] for i in order]):
             repeat_route = None
             return
         status.text = f"{repeat_label()}."
@@ -484,11 +694,12 @@ try:
 
     def start_repeat():
         global repeat_route, repeat_rounds, repeat_leg
-        if len(waypoints) < 2 or door_pick or ros_reset is not None or ros_map is None:
+        route, headings, doors, labels = selected_route()
+        if len(route) < 2 or door_pick or ros_reset is not None or ros_map is None:
             status.text = "Repeat needs at least two waypoints and a ready SLAM map."
             return
         stop()
-        repeat_route = ([point.copy() for point in waypoints], dict(waypoint_headings), dict(door_segments))
+        repeat_route = (route, headings, doors, labels)
         repeat_rounds = repeat_count.as_int
         repeat_leg = 0
         launch_repeat_leg()
@@ -497,6 +708,9 @@ try:
         global drive_started, last_marker_update, last_scan, drive_targets, next_target
         global ros_goal, ros_route_id, resume_goal, nav_enabled, pending, paused_drive_targets
         if ros_mode:
+            if dock is not None and (dock.attached or dock.state == "docking"):
+                status.text = "Finish undocking before starting a mission."
+                return
             if nav_enabled:
                 return
             if resume_goal is not None and resume_goal["start_index"] < len(resume_goal["poses"]):
@@ -511,7 +725,7 @@ try:
                 print(status.text, flush=True)
             else:
                 stop()
-                drive_ros_route(waypoints, waypoint_headings, door_segments)
+                drive_ros_route(*selected_route())
             return
         if paused_drive_targets:
             heading = int(np.argmin(abs(np.angle(np.exp(1j * (HEADING_ANGLES - math.radians(yaw.Get())))))))
@@ -535,6 +749,10 @@ try:
             print(status.text, flush=True)
 
     def stop(*, remember=False):
+        global dock_route
+        if dock is not None and dock.state in {"returning", "docking", "seating", "standing_up", "undocking"}:
+            dock.state = "blocked"
+            dock_route = None
         global drive_started, ros_goal, ros_command, jog_held, nav_enabled, jog_heading
         global ros_route_id, repeat_route, resume_goal, ros_turn_heading, paused_drive_targets
         drive_started = None
@@ -561,8 +779,8 @@ try:
             paused_drive_targets = drive_targets[next_target:]
         stop(remember=True)
 
-    def send_ros(message):
-        ros_link.sendto(json.dumps(message, separators=(",", ":")).encode(), ros_peer)
+    def send_ros(message, peer=None):
+        ros_link.sendto(json.dumps(message, separators=(",", ":")).encode(), ros_peer if peer is None else peer)
 
     def set_narrow(model):
         global narrow_mode
@@ -575,7 +793,10 @@ try:
 
     def jog(linear, angular):
         global jog_held, jog_velocity, jog_heading
-        if ros_reset is not None:
+        if dynamics is not None and dynamics.balance_stopped:
+            status.text = balance_stop_message
+            return
+        if ros_reset is not None or (dock is not None and (dock.attached or dock.state == "docking")):
             return
         stop()
         jog_velocity = (linear, angular)
@@ -614,10 +835,12 @@ try:
         return point, new_angle
 
     def step_ros():
+        global web_motion, dock_route
+        global lidar_cloud_at
         global ros_turn_heading, ros_route_id, nav_enabled, repeat_route, repeat_leg, resume_goal
         global ros_command, ros_command_at, ros_goal, ros_map, pending, lidar_hits
         global ros_tick_at, telemetry_at, ros_draw_at, ros_reset, start_xy
-        global active_nav_narrow
+        global active_nav_narrow, ros_door_passage
         now = time.monotonic()
         updated_map = False
         while True:
@@ -629,8 +852,11 @@ try:
                 continue
             message = json.loads(data)
             kind = message["type"]
+            if kind in {"ack", "route_progress", "route_result", "status", "nav_mode", "reset_result"}:
+                sim_trace.emit("bridge_message_received", route_id=message.get("id", ros_route_id), data=message)
             if kind == "velocity":
                 ros_command = (message["linear"], message["angular"])
+                ros_door_passage = bool(message.get("door_passage", False))
                 ros_turn_heading = message.get("turn_heading")
                 ros_command_at = now
             elif kind == "ack" and ros_goal is not None and message["id"] == ros_goal["id"]:
@@ -648,6 +874,13 @@ try:
                 print(status.text, flush=True)
                 if message["ok"]:
                     resume_goal = None
+                if dock_route == message["id"]:
+                    dock_route = None
+                    if message["ok"]:
+                        dock.move("docking", now)
+                        status.text = "Dock: staging reached. Starting low-speed alignment."
+                    else:
+                        dock.state = "blocked"
                 if repeat_route is not None:
                     if message["ok"]:
                         repeat_leg += 1
@@ -662,6 +895,12 @@ try:
             elif kind == "nav_mode":
                 active_nav_narrow = bool(message["narrow"])
             elif kind == "rviz_goal":
+                if dynamics is not None and dynamics.balance_stopped:
+                    status.text = balance_stop_message
+                    continue
+                if dock is not None and (dock.attached or dock.state == "docking"):
+                    status.text = "Finish undocking before sending an RViz goal."
+                    continue
                 if ros_reset is not None or ros_map is None:
                     status.text = "RViz goal ignored: wait for the SLAM map."
                     continue
@@ -723,18 +962,42 @@ try:
         x, y, _ = xyz.Get()
         traffic.step(now, (x, y), occupied)
         angle = math.radians(yaw.Get())
-        if nav_enabled and now - ros_command_at < .35:
+        previous_dock_state = dock.state if dock is not None else None
+        dock_command = (dock.update(np.array([x, y]), angle, web_motion, lidar_hits,
+                                    robot_profile.half_extents(), now, dt, dynamics.dock_contact(),
+                                    dynamics.seat_fraction <= .001 and dynamics.data.qpos[2] >= .47)
+                        if dock is not None else None)
+        if dock is not None and dock.state != previous_dock_state:
+            status.text = {
+                "ready": "Dock: undocked.", "charging": "Dock: seated. Simulated charging started.",
+                "seating": "Dock: lowering the body onto the charging station.",
+                "undocking": "Dock: standing posture reached. Reversing out.",
+                "full": "Dock: simulated battery full.", "blocked": "Dock stopped: path blocked or pose out of tolerance.",
+            }[dock.state]
+            print(status.text, flush=True)
+            update_dock_model()
+        dock_driving = previous_dock_state in {"docking", "seating", "standing_up", "undocking"}
+        if dock_driving:
+            command = dock_command
+        elif nav_enabled and now - ros_command_at < .35:
             command = ros_command
         else:
             command = ramp_jog(dt)
         use_narrow = active_nav_narrow if nav_enabled else narrow_mode
         forward, reverse, turn = drive_settings.limits(driving, use_narrow)
         linear, angular = [float(v) for v in np.clip(command, [-reverse, -turn], [forward, turn])]
+        if dock is not None and dock.state in {"charging", "full"}:
+            linear = angular = 0.
         if nav_enabled and ros_turn_heading is not None and angular and dt > 0.:
             error = math.remainder(ros_turn_heading - angle, 2 * math.pi)
-            angular = math.copysign(min(abs(angular), abs(error) / dt), error) if angular * error > 0 else 0.
+            if dynamics is not None and not ros_door_passage:
+                yaw_rate = dynamics.state()[4]
+                correction = 1.8 * error - .55 * yaw_rate
+                angular = float(np.clip(correction, -abs(angular), abs(angular))) if correction * error > 0. else 0.
+            else:
+                angular = math.copysign(min(abs(angular), abs(error) / dt), error) if angular * error > 0 else 0.
             linear = 0.
-        locked = jog_heading if not nav_enabled and linear else None
+        locked = jog_heading if not nav_enabled and linear and not dock_driving else None
         if locked is not None:
             angular = 0.
         trial, new_angle = integrate_motion(x, y, angle, linear, angular, dt, locked)
@@ -743,7 +1006,41 @@ try:
         pose_map = narrow_oriented if use_narrow else oriented
         allowed = all(0 <= cell[i] < grid.shape[i] for i in range(2)) and pose_map[heading, *cell]
         allowed = allowed and traffic.allows_robot_step((x, y), trial)
-        if allowed and (linear or angular):
+        motion_gate = "accepted" if allowed else "planned_pose_blocked"
+        if dynamics is not None:
+            previous = dynamics.data.qpos.copy()
+            compact = compact_stance is not None and compact_stance.as_bool
+            adaptive = (adaptive_gait is not None and adaptive_gait.as_bool and not use_narrow
+                        and not compact and not dock_driving and not dock.attached)
+            leg_turn = (not use_narrow and not dock_driving and not dock.attached
+                        and not (nav_enabled and ros_door_passage))
+            was_balance_stopped = dynamics.balance_stopped
+            dynamics.advance(dt, linear if allowed else 0., angular if allowed else 0.,
+                             mode="adaptive" if adaptive else "rolling",
+                             narrow=nav_enabled and ros_door_passage,
+                             compact=compact and not dock_driving and not dock.attached, seated=dock.seated,
+                             turn_assist=leg_turn, balance_control=not dock_driving and not dock.attached)
+            if dynamics.balance_stopped and not was_balance_stopped:
+                sim_trace.emit("motion_stopped", route_id=ros_route_id, reason="m20_balance_limit",
+                               pose=previous[:7])
+                pause()
+                update_dock_model()
+                status.text = balance_stop_message
+            if dynamics.balance_stopped:
+                motion_gate = "balance_stop"
+            px, py, pa, linear, angular = dynamics.state()
+            actual_cell = tuple(np.floor((np.array([px, py]) - ORIGIN) / SIZE).astype(int))
+            actual_heading = int(np.argmin(abs(np.angle(np.exp(1j * (HEADING_ANGLES - pa))))))
+            if (not all(0 <= actual_cell[i] < grid.shape[i] for i in range(2))
+                    or not pose_map[actual_heading, *actual_cell]
+                    or not traffic.allows_robot_step((x, y), (px, py))):
+                dynamics.reject_step(previous)
+                if motion_gate != "balance_stop":
+                    motion_gate = "physics_pose_blocked"
+                px, py, pa, linear, angular = dynamics.state()
+            x, y, angle = px, py, pa
+            show_pose((x, y, angle))
+        elif allowed and (linear or angular):
             x, y = trial
             angle = new_angle
             set_pose((x, y, angle))
@@ -753,13 +1050,27 @@ try:
                 jog_actual.fill(0.)
                 status.text = "Jog stopped: obstacle or unsupported floor."
             linear = angular = 0.
+        web_motion = (linear, angular)
+        if nav_enabled or jog_held or dock_driving:
+            sim_trace.emit("motion_applied", route_id=ros_route_id, every=.5, pose=(x, y, angle),
+                           requested=command, actual=web_motion, motion_gate=motion_gate,
+                           narrow=use_narrow, door_passage=ros_door_passage)
         if now - telemetry_at >= .1:
             telemetry_at = now
             ranges, lidar_hits = scan_lidar_ranges(traffic.scan_grid(occupied), (x, y, angle))
-            update_lidar_display((x, y, angle), lidar_hits)
+            if lidar_3d is None:
+                update_lidar_display((x, y, angle), lidar_hits)
             telemetry = {"type": "telemetry", "pose": [x,y,angle], "velocity": [linear,angular],
                       "ranges": ranges.tolist(), "drive_settings": driving,
                       "obstacle_edits": [removed_regions, [point.tolist() for point in obstacles]]}
+            if dock is not None:
+                telemetry["dock"] = {"pose": dock.pose, "staging": dock.staging.tolist(),
+                                     "state": dock.state, "battery": dock.battery,
+                                     "z": float(floor_height(dock.pose[1], floor_profile))}
+            if dynamics is not None:
+                telemetry["joints"] = dynamics.joint_state()
+                telemetry["bodies"] = [[name, position.tolist(), quaternion.tolist()]
+                                       for name, position, quaternion in dynamics.body_transforms()]
             if use_narrow:
                 telemetry["door_obstacle_ranges"] = []
                 if traffic.actors or obstacles:
@@ -771,6 +1082,10 @@ try:
             send_ros(telemetry)
             if ros_goal is not None:
                 send_ros(ros_goal)
+            if lidar_3d is not None and now - lidar_cloud_at >= .20:
+                lidar_cloud_at = now
+                scan_m20_lidar()
+                update_lidar_display((x, y, angle), lidar_hits)
             updated_map = updated_map or now - ros_draw_at >= .3
         if updated_map:
             ros_draw_at = now
@@ -804,10 +1119,11 @@ try:
     def update_waypoint_markers():
         global displayed_waypoints, waypoint_label_transform
         points = tuple(tuple(point) for point in waypoints)
-        door_points = frozenset((*door_segments, *door_segments.values()))
-        if displayed_waypoints == (points, door_points):
+        numbers = waypoint_numbers()
+        selected = tuple(i for i in range(len(points)) if i not in excluded_waypoints)
+        if displayed_waypoints == (points, numbers, selected):
             return
-        displayed_waypoints = (points, door_points)
+        displayed_waypoints = (points, numbers, selected)
         waypoint_label_transform = None
         waypoint_labels_3d.clear()
         root = "/World/WaypointMarkers"
@@ -821,18 +1137,22 @@ try:
             if points:
                 UsdGeom.Xform.Define(stage, root)
             for index, (x, y) in enumerate(points):
-                path = f"{root}/Waypoint_{index + 1}"
+                number = numbers.get(index)
+                path = f"{root}/Waypoint_{number}" if number is not None else f"{root}/Door_{index + 1}"
                 marker = UsdGeom.Xform.Define(stage, path)
                 marker.AddTranslateOp().Set(Gf.Vec3d(x, y, floor_height(y, floor_profile)))
-                color = (1., .67, .12) if index in door_points else (.12, .9, .75)
+                color = ((.42, .48, .50) if index in excluded_waypoints else
+                         (1., .67, .12) if number is None else (.12, .9, .75))
                 circle = [(math.cos(a), math.sin(a)) for a in np.linspace(0., 2 * math.pi, 33)]
                 floor_ring = [(u * .12, v * .12, .035) for u, v in circle]
                 waypoint_curves(path + "/Pointer",
                                 [floor_ring, [(0., 0., .035), (0., 0., 1.42)]], color, .021)
+                if number is None:
+                    continue
                 label_path = path + "/Number"
                 label = UsdGeom.Xform.Define(stage, label_path)
                 waypoint_labels_3d.append(label.MakeMatrixXform())
-                number = str(index + 1)
+                number = str(number)
                 radius = max(.18, .067 * len(number) + .06)
                 outline = [(u * radius, v * .18, 0.) for u, v in circle]
                 plate = UsdGeom.Mesh.Define(stage, label_path + "/Background")
@@ -852,6 +1172,8 @@ try:
         orient_waypoint_labels()
 
     def draw_map():
+        if ros_mode and waypoint_list.visible:
+            refresh_waypoint_list()
         update_waypoint_markers()
         with Usd.EditContext(stage, stage.GetSessionLayer()):
             visibility = "inherited" if pending is not None else "invisible"
@@ -882,12 +1204,24 @@ try:
 
         if pending is not None:
             draw.line([pixel(p) for p in pending], fill="#3dfaff", width=3)
+        if dock is not None:
+            px, py = pixel(dock.center)
+            draw.line((pixel(dock.staging), (px, py)), fill="#4adcb3", width=2)
+            draw.rectangle((px - 6, py - 6, px + 6, py + 6), fill="#19a884", outline="white")
+            draw.text((px + 9, py - 6), "DOCK", fill="white", stroke_width=1, stroke_fill="black")
         if map_view_point is not None:
             px, py = pixel(map_view_point)
             draw.line((px-6, py, px+6, py), fill="#a6c8ff", width=2)
             draw.line((px, py-6, px, py+6), fill="#a6c8ff", width=2)
         for entry, exit_index in door_segments.items():
             draw.line([pixel(waypoints[entry]), pixel(waypoints[exit_index])], fill="#ffcb42", width=3)
+        for index, (kind, target) in waypoint_landmarks.items():
+            px, py = pixel(target)
+            color = "#ff6066" if kind == "Extinguisher" else "#71bbff"
+            draw.line((pixel(waypoints[index]), (px, py)), fill=color, width=2)
+            draw.polygon([(px, py - 5), (px + 5, py), (px, py + 5), (px - 5, py)],
+                         fill=color, outline="white")
+        numbers = waypoint_numbers()
         for index, point in enumerate([start_xy, *waypoints]):
             x, y = pixel(point)
             cell = nearest(cells, point)
@@ -895,8 +1229,11 @@ try:
             reachable = (components[cell] == components[nearest(cells, start_xy)]
                          and np.linalg.norm(cell_xy - point) <= .65)
             color = ("#ffb23e" if reachable else "#ef5350") if index else "#20d9a5"
+            if index - 1 in excluded_waypoints:
+                color = "#69757a"
             draw.ellipse((x - 7, y - 7, x + 7, y + 7), fill=color, outline="white")
-            draw.text((x + 10, y - 7), str(index) if index else "S", fill="white", stroke_width=1, stroke_fill="black")
+            label = "S" if index == 0 else str(numbers[index - 1]) if index - 1 in numbers else "D"
+            draw.text((x + 10, y - 7), label, fill="white", stroke_width=1, stroke_fill="black")
             if index - 1 in waypoint_headings:
                 angle = math.radians(waypoint_headings[index - 1])
                 ux, uy = math.cos(angle), -math.sin(angle)
@@ -933,6 +1270,10 @@ try:
             draw.ellipse((px-3, py-3, px+3, py+3), fill="#ffd466")
         draw.ellipse((x - 4, y - 4, x + 4, y + 4), fill="#ff67e2", outline="white")
         map_provider.set_bytes_data(list(overlay.tobytes()), [overlay.width, overlay.height])
+        if web_panel is not None and time.monotonic() - web_panel.last_map_request < 2.:
+            output = io.BytesIO()
+            overlay.save(output, format="PNG")
+            web_panel.map = output.getvalue()
 
     def map_relative(x, y):
         xpos = (x - map_image.screen_position_x) / map_image.computed_width
@@ -994,8 +1335,19 @@ try:
             map_pan = None
 
     def accept_pick(pos):
+        global dock_pick, dock_anchor
         global start_xy, pending, pick_start, picking_obstacle, door_pick, removed_corner
         global moving_kind, moving_start
+        if dock_pick:
+            if dock_anchor is None:
+                dock_anchor = pos
+                status.text = "Dock: click a point ahead of the robot to set its docking heading."
+            elif np.linalg.norm(pos - dock_anchor) >= .2:
+                dx, dy = pos - dock_anchor
+                if set_dock_pose((*dock_anchor, math.atan2(dy, dx))):
+                    dock_pick = False
+                    dock_anchor = None
+            return
         if moving_kind is not None:
             if moving_start is None:
                 moving_start = pos
@@ -1051,7 +1403,7 @@ try:
             if resume_goal is not None:
                 stop()
             waypoints.append(pos.tolist())
-            status.text = f"Waypoint {len(waypoints)} added: X {pos[0]:.2f}, Y {pos[1]:.2f}."
+            status.text = f"Waypoint {len(waypoint_numbers())} added: X {pos[0]:.2f}, Y {pos[1]:.2f}."
             draw_map()
             return
         cell = nearest(cells, pos)
@@ -1088,7 +1440,7 @@ try:
 
     def add_obstacle(pos):
         if np.linalg.norm(np.asarray(tuple(xyz.Get())[:2]) - pos) < .85:
-            status.text = "Place the obstacle farther from MoMa."
+            status.text = f"Place the obstacle farther from {model_name}."
             return
         stop()
         obstacles.append(np.asarray(pos))
@@ -1172,7 +1524,7 @@ try:
             from scipy.ndimage import label
 
             support = np.load(ROOT / "nav_floor_support.npy")
-            dimensions = json.loads((ROOT / "moma_dimensions.json").read_text())
+            dimensions = robot_profile.dimensions()
             removed, added_occupied = obstacle_edit_masks(scanned_occupied.shape, removed_regions, obstacles)
             occupied = (scanned_occupied & ~removed) | added_occupied
             oriented = footprint_maps(support, occupied, dimensions)
@@ -1313,6 +1665,24 @@ try:
         door_segments[index] = index + 1
         return True
 
+    def automatic_door_transits(start, route, headings, doors):
+        expanded, expanded_headings, expanded_doors = [], {}, {}
+        indices = {}
+        for index, goal in enumerate(route):
+            previous = route[index - 1] if index else start
+            manual_crossing = any(entry < index <= exit_index for entry, exit_index in doors.items())
+            lane = None if manual_crossing else rviz_door_crossing(previous, goal)
+            if lane is not None:
+                expanded_doors[len(expanded)] = len(expanded) + 1
+                expanded.extend(lane)
+                print(f"Automatic door transit inserted before route point {index + 1}: {lane}", flush=True)
+            indices[index] = len(expanded)
+            expanded.append(goal)
+            if index in headings:
+                expanded_headings[indices[index]] = headings[index]
+        expanded_doors.update({indices[entry]: indices[exit_index] for entry, exit_index in doors.items()})
+        return expanded, expanded_headings, expanded_doors
+
     def add_known_door():
         global door_pick, pick_start, pending
         stop()
@@ -1330,17 +1700,133 @@ try:
         if not append_door_lane(lane):
             return
         pending = None
-        status.text = f"Door waypoints {len(waypoints) - 1} and {len(waypoints)} added. Press Drive."
+        status.text = "Door transit added. Press Drive."
         draw_map()
+
+    def add_landmark_waypoint(kind):
+        global splat_positions
+        from scan_landmarks import approach_pose, extinguisher_candidates, open_doorways
+
+        if nav_enabled or ros_reset is not None or door_pick or pick_start:
+            status.text = "Pause driving and finish the current map selection first."
+            return
+        try:
+            if kind not in landmark_cache:
+                prim = stage.GetPrimAtPath("/World/GaussianScan")
+                if splat_positions is None:
+                    splat_positions = np.asarray(prim.GetAttribute("positions").Get())
+                opacities = np.asarray(prim.GetAttribute("opacities").Get())
+                if kind == "Extinguisher":
+                    colors = np.asarray(prim.GetAttribute("primvars:displayColor").Get())
+                    landmark_cache[kind] = [(point, None) for point in
+                                            extinguisher_candidates(splat_positions, colors, opacities, floor_profile)]
+                else:
+                    landmark_cache[kind] = open_doorways(
+                        splat_positions, opacities, floor_profile, scanned_occupied, scanned_maps[3],
+                    )
+        except (TypeError, ValueError, RuntimeError) as error:
+            status.text = f"Scan data unavailable for landmark search: {error}"
+            return
+        previous = np.asarray(waypoints[-1] if waypoints else tuple(xyz.Get())[:2])
+        candidates = landmark_cache[kind]
+        remaining = []
+        unreachable = already_added = 0
+        for target, normal in candidates:
+            if any(np.linalg.norm(target - selected) < .10 for _, selected in waypoint_landmarks.values()):
+                already_added += 1
+                continue
+            approach = approach_pose(target, normal, previous, oriented, components, occupied,
+                                     robot_profile.half_extents())
+            if approach is None:
+                unreachable += 1
+                continue
+            xy, heading = approach
+            remaining.append((target, xy, heading))
+        if remaining:
+            stop()
+        added = 0
+        while remaining:
+            nearest_index = min(range(len(remaining)), key=lambda i: np.linalg.norm(remaining[i][1] - previous))
+            target, xy, heading = remaining.pop(nearest_index)
+            waypoint_headings[len(waypoints)] = math.degrees(heading)
+            waypoint_landmarks[len(waypoints)] = (kind, target)
+            waypoints.append(xy.tolist())
+            print(f"{kind} candidate {target.tolist()}: waypoint {len(waypoint_numbers())} at {xy.tolist()}.", flush=True)
+            previous = xy
+            added += 1
+            if kind != "Extinguisher":
+                break
+        status.text = (f"{kind}: {len(candidates)} candidates, {added} added, "
+                       f"{already_added} already marked, {unreachable} without a clear approach.")
+        print(status.text, flush=True)
+        draw_map()
+
+    def update_dock_model():
+        x, y, heading = dock.pose
+        dynamics.place_dock(x, y, heading)
+        with Usd.EditContext(stage, stage.GetSessionLayer()):
+            dock_translate.Set(Gf.Vec3d(x, y, floor_height(y, floor_profile)))
+            dock_rotate.Set(math.degrees(heading))
+            engaged = dock.state in {"charging", "full"}
+            for indicator in dock_indicators:
+                indicator.Set([Gf.Vec3f(.94, .16, .08) if engaged else Gf.Vec3f(.10, .8, .3)])
+
+    def set_dock_pose(pose):
+        if nav_enabled or jog_held or dock.attached or dock.state in {"docking", "returning"}:
+            status.text = "Stop or undock before moving the station."
+            return False
+        x, y, heading = pose
+        center = np.array([x, y])
+        axis = np.array([math.cos(heading), math.sin(heading)])
+        anchor = center - DOCK_BODY_OFFSET * axis
+        staging = anchor - STAGING_DISTANCE * axis
+        if clear_straight_segment(staging, center, oriented) is None:
+            status.text = "Dock placement needs a clear straight approach."
+            return False
+        dock.pose = (*map(float, anchor), float(heading))
+        dock.state = "ready"
+        update_dock_model()
+        status.text = "Dock location and heading set."
+        draw_map()
+        return True
+
+    def pick_charging_dock():
+        global dock_pick, dock_anchor
+        if nav_enabled or dock.attached or dock.state in {"docking", "returning"}:
+            status.text = "Stop or undock before moving the station."
+            return
+        cancel_obstacle_pick()
+        dock_anchor = None
+        dock_pick = True
+        status.text = "Dock: click the floor where the robot should stop for charging."
+
+    def return_to_dock():
+        global dock_route
+        if dock.attached or dock.state in {"returning", "docking"}:
+            return
+        if clear_straight_segment(dock.staging, dock.center, oriented) is None:
+            status.text = "Dock: approach is blocked."
+            return
+        stop()
+        if drive_ros_route([dock.staging.tolist()], {0: math.degrees(dock.pose[2])}, {}):
+            dock_route = ros_route_id
+            dock.state = "returning"
+            status.text = "Dock: returning to the staging point via Nav2."
+
+    def leave_dock():
+        if dock.state not in {"charging", "full"}:
+            return
+        dock.move("standing_up", time.monotonic())
+        status.text = "Dock: charging stopped. Raising the body before reversing."
 
     def request_start(pos, heading=None):
         global ros_reset, ros_reset_at, ros_reset_pose, pick_start
-        if ros_reset is not None:
+        if ros_reset is not None or (dock is not None and (dock.attached or dock.state == "docking")):
             return
         cell = nearest(cells, pos)
         xy = ORIGIN + (np.asarray(cell) + .5) * SIZE
         if np.linalg.norm(xy - pos) > .65:
-            status.text = "Select a scanned floor cell for MoMa."
+            status.text = f"Select a scanned floor cell for {model_name}."
             return
         valid = np.flatnonzero(oriented[:, *cell])
         angle = math.radians(yaw.Get()) if heading is None else heading
@@ -1357,6 +1843,8 @@ try:
         stop()
         waypoints.clear()
         waypoint_headings.clear()
+        waypoint_landmarks.clear()
+        excluded_waypoints.clear()
         door_segments.clear()
         door_pick = 0
         pending = None
@@ -1369,8 +1857,11 @@ try:
         if waypoints:
             stop()
             last = len(waypoints) - 1
+            excluded_waypoints.discard(last)
             waypoint_headings.pop(len(waypoints) - 1, None)
+            waypoint_landmarks.pop(last, None)
             if door_segments.pop(last - 1, None) == last:
+                excluded_waypoints.discard(last - 1)
                 waypoint_headings.pop(last - 1, None)
                 waypoints.pop()
             door_pick = 0
@@ -1393,16 +1884,21 @@ try:
         populate_settings(driving)
         settings_window.visible = True
 
-    def apply_settings():
+    def save_drive_settings(values):
         global driving
         try:
-            driving = drive_settings.save({key: model.as_float for key, model in setting_models.items()})
+            driving = drive_settings.save(values)
         except OSError as exc:
             settings_status.text = f"Could not save: {exc}"
+            status.text = settings_status.text
             return
         stop()
         populate_settings(driving)
         settings_status.text = "Saved. Press Drive to resume with these limits."
+        status.text = settings_status.text
+
+    def apply_settings():
+        save_drive_settings({key: model.as_float for key, model in setting_models.items()})
 
     with settings_window.frame:
         with ui.VStack(spacing=4):
@@ -1418,27 +1914,80 @@ try:
             settings_status = ui.Label("", height=34, word_wrap=True)
 
     if ros_mode:
+        waypoint_list = ui.Window("Waypoint List", width=510, height=410, visible=False)
+
+        def select_waypoints(indices, enabled):
+            if nav_enabled:
+                status.text = "Pause driving before changing waypoint selection."
+                return
+            stop()
+            if enabled:
+                excluded_waypoints.difference_update(indices)
+            else:
+                excluded_waypoints.update(indices)
+            draw_map()
+
+        def build_waypoint_list():
+            with ui.VStack(spacing=5):
+                with ui.HStack(height=28):
+                    ui.Button("Select all", clicked_fn=lambda: select_waypoints(range(len(waypoints)), True))
+                    ui.Button("Clear selection", clicked_fn=lambda: select_waypoints(range(len(waypoints)), False))
+                    ui.Button("Drive selected", clicked_fn=drive)
+                with ui.ScrollingFrame():
+                    with ui.VStack(spacing=3):
+                        numbers = waypoint_numbers()
+                        for i, point in enumerate(waypoints):
+                            if i in door_segments:
+                                label = "Door transit"
+                                indices = (i, door_segments[i])
+                            elif i in numbers:
+                                landmark = waypoint_landmarks.get(i)
+                                label = f"{numbers[i]}. {landmark[0] if landmark else 'Waypoint'}"
+                                indices = (i,)
+                            else:
+                                continue
+                            with ui.HStack(height=25):
+                                checked = ui.SimpleBoolModel(i not in excluded_waypoints)
+                                ui.CheckBox(model=checked, width=24, enabled=not nav_enabled)
+                                checked.add_value_changed_fn(
+                                    lambda model, group=indices: select_waypoints(group, model.as_bool)
+                                )
+                                ui.Label(label, width=220)
+                                ui.Label(f"({point[0]:.2f}, {point[1]:.2f})")
+
+        def refresh_waypoint_list():
+            global waypoint_list_signature
+            signature = (tuple(tuple(point) for point in waypoints), tuple(door_segments.items()),
+                         frozenset(excluded_waypoints), nav_enabled, door_pick)
+            if signature != waypoint_list_signature:
+                waypoint_list_signature = signature
+                waypoint_list.frame.rebuild()
+
+        def show_waypoint_list():
+            waypoint_list.visible = True
+            refresh_waypoint_list()
+
+        waypoint_list.frame.set_build_fn(build_waypoint_list)
         heading_window = ui.Window("Waypoint Heading", width=355, height=175, visible=False)
 
         def selected_waypoint():
-            index = waypoint_index.as_int - 1
-            return index if 0 <= index < len(waypoints) else None
+            return next((i for i, number in waypoint_numbers().items() if number == waypoint_index.as_int), None)
 
         def refresh_heading(*args):
             index = selected_waypoint()
             if index is None:
-                heading_status.text = f"Pick a waypoint number from 1 to {len(waypoints)}."
+                heading_status.text = f"Pick a waypoint number from 1 to {len(waypoint_numbers())}."
                 return
             value = waypoint_headings.get(index)
             heading_value.set_value(0. if value is None else value)
             heading_status.text = ("Automatic approach heading." if value is None
-                                   else f"Waypoint {index + 1}: {value:.1f} degrees.")
+                                   else f"Waypoint {waypoint_numbers()[index]}: {value:.1f} degrees.")
 
         def show_heading():
-            if not waypoints:
+            if not waypoint_numbers():
                 status.text = "Add a waypoint first."
                 return
-            waypoint_index.set_value(len(waypoints))
+            waypoint_index.set_value(len(waypoint_numbers()))
             refresh_heading()
             heading_window.visible = True
 
@@ -1453,7 +2002,7 @@ try:
             stop()
             refresh_heading()
             draw_map()
-            status.text = f"Waypoint {index + 1} heading updated. Press Drive."
+            status.text = f"Waypoint {waypoint_numbers()[index]} heading updated. Press Drive."
 
         with heading_window.frame:
             with ui.VStack(spacing=6):
@@ -1528,6 +2077,28 @@ try:
                     repeat_count = ui.IntDrag(min=1, max=20, step=1, width=45,
                                               model=ui.SimpleIntModel(2)).model
                     ui.Button("Repeat test", clicked_fn=start_repeat)
+                if dynamics is not None:
+                    with ui.HStack(height=22):
+                        ui.Label("Adaptive legs (flat floor uses wheels by default)", width=330)
+                        adaptive_gait = ui.CheckBox().model
+                    with ui.HStack(height=22):
+                        ui.Label("Compact stance (wheel drive)", width=330)
+                        compact_stance = ui.CheckBox().model
+                    with ui.HStack(height=24):
+                        ui.Label("Pan", width=34)
+                        pan_model = ui.FloatDrag(min=-160., max=160., step=1.).model
+                        ui.Label("Tilt", width=34)
+                        tilt_model = ui.FloatDrag(min=-45., max=60., step=1.).model
+                        ui.Button("Camera view", clicked_fn=lambda: web_command({"action": "camera_payload"}))
+                    for axis_model in (pan_model, tilt_model):
+                        axis_model.add_value_changed_fn(
+                            lambda _: pan_tilt.command(pan_model.as_float, tilt_model.as_float)
+                        )
+                    with ui.HStack(height=25):
+                        ui.Button("Place sim dock", clicked_fn=pick_charging_dock)
+                        ui.Button("Simulate charging", clicked_fn=return_to_dock)
+                        ui.Button("Simulate undocking", clicked_fn=leave_dock)
+                    dock_ui = ui.Label("Dock ready · Battery 65% (sim)", height=22)
             status = ui.Label("", height=32, word_wrap=True)
             with ui.HStack(height=27):
                 obstacle_type = ui.ComboBox(0, "Box", "Barrel", width=75)
@@ -1542,6 +2113,9 @@ try:
                     ui.Button("Demo traffic", clicked_fn=add_demo_traffic)
                     traffic_button = ui.Button("Pause traffic", clicked_fn=toggle_traffic)
                     ui.Button("Clear traffic", clicked_fn=clear_traffic)
+                with ui.HStack(height=27):
+                    ui.Button("Find all extinguishers", clicked_fn=lambda: add_landmark_waypoint("Extinguisher"))
+                    ui.Button("Find open door", clicked_fn=lambda: add_landmark_waypoint("Open door"))
             with ui.HStack(height=22):
                 ui.Label("Wheel zoom | Right/middle drag")
                 ui.Button("-", width=25, clicked_fn=lambda: zoom_map([.5, .5], -1))
@@ -1565,6 +2139,7 @@ try:
                 ui.Button("Undo waypoint", clicked_fn=undo_waypoint)
                 ui.Button("Clear waypoints", clicked_fn=clear_waypoints)
                 if ros_mode:
+                    ui.Button("Waypoint list", clicked_fn=show_waypoint_list)
                     ui.Button("Heading", clicked_fn=show_heading)
                     ui.Button("Door", clicked_fn=add_known_door)
                     ui.Button("Pick door", clicked_fn=place_door)
@@ -1577,11 +2152,386 @@ try:
     mouse = omni.appwindow.get_default_app_window().get_mouse()
     update_follow(orbit.model)
     write_motion(np.asarray(seed))
+    if dock is not None:
+        update_dock_model()
     draw_map()
     status.text = "ROS 2 SLAM / Nav2 mode. Use Jog to map." if ros_mode else "Add waypoints or press Drive for the demo."
     interior()
-    print("S20 Gaussian stage and route controls ready", flush=True)
+    print(f"S20 Gaussian stage and route controls ready ({model_name})", flush=True)
     print(f"Gaussian antialiasing mode: {carb.settings.get_settings().get('/rtx/post/aa/op')}", flush=True)
+    print(f"Viewport resolution: {viewport.resolution}, scale={viewport.resolution_scale:g}", flush=True)
+    if ros_mode:
+        from omni.kit.viewport.utility import capture_viewport_to_buffer
+        from web_operator import PORT, WebOperator
+
+        try:
+            web_panel = WebOperator()
+        except OSError as error:
+            print(f"Web operator could not start: {error}", flush=True)
+        else:
+            web_encoder = ThreadPoolExecutor(max_workers=1, thread_name_prefix="s20-video")
+            web_encode_job = None
+            web_frame_requested_at = -math.inf
+            capsule_pointer = ctypes.pythonapi.PyCapsule_GetPointer
+            capsule_pointer.argtypes = [ctypes.py_object, ctypes.c_char_p]
+            capsule_pointer.restype = ctypes.c_void_p
+            capsule_name = ctypes.pythonapi.PyCapsule_GetName
+            capsule_name.argtypes = [ctypes.py_object]
+            capsule_name.restype = ctypes.c_char_p
+            web_capture_pending = False
+            web_updated_at = 0.
+            web_events = []
+            print(f"Web operator ready: http://127.0.0.1:{PORT}/", flush=True)
+
+    def web_revision():
+        return str(hash((tuple(map(tuple, waypoints)), tuple(door_segments.items()))))
+
+    def web_command(command):
+        global map_origin, web_jog, web_jog_deadline
+        global dock_pick, dock_anchor
+        action = command["action"]
+        if action in {"drive", "pause", "plan", "start_pose", "dock_pose", "repeat", "toggle"}:
+            sim_trace.emit("web_command_received", route_id=ros_route_id, data=command)
+        if action in {"start_pose", "dock_pose"}:
+            if nav_enabled or jog_held or ros_reset is not None:
+                status.text = "Pause driving before updating a pose."
+                return
+            points = [command.get(key) for key in ("position", "direction")]
+            if not all(isinstance(point, list) and len(point) == 2 and
+                       all(type(value) in (int, float) and 0. <= value <= 1. for value in point)
+                       for point in points):
+                return
+            position, tip = map(map_world, points)
+            dx, dy = tip - position
+            if math.hypot(dx, dy) < .01:
+                return
+            heading = math.atan2(dy, dx)
+            if action == "start_pose":
+                request_start(position, heading)
+            elif dock is not None and set_dock_pose((*position, heading)):
+                dock_pick = False
+                dock_anchor = None
+            return
+        if action == "view_camera":
+            mode = command.get("mode")
+            delta = [command.get("x"), command.get("y")]
+            if mode in ("orbit", "pan", "zoom") and all(
+                type(value) in (int, float) and math.isfinite(value) and abs(value) <= 1. for value in delta
+            ):
+                move_view_camera(mode, *delta)
+            return
+        if action == "jog_stop":
+            if web_jog is not None:
+                end_jog()
+                web_jog = None
+            return
+        if action == "jog":
+            directions = {"forward": (1., 0.), "reverse": (-1., 0.), "left": (0., 1.), "right": (0., -1.)}
+            direction = command.get("direction")
+            if nav_enabled or ros_reset is not None or not isinstance(direction, str) or direction not in directions:
+                return
+            if direction != web_jog or not jog_held:
+                linear, angular = directions[direction]
+                jog(linear * driving["jog_speed"], angular * driving["jog_turn"])
+            web_jog = direction
+            web_jog_deadline = time.monotonic() + .45
+            return
+        if pan_tilt is not None:
+            if action == "camera_payload":
+                viewport.camera_path = pan_tilt.camera_path
+                return
+            if action == "pan_tilt":
+                angles = [command.get("pan"), command.get("tilt")]
+                if all(type(value) in (float, int) and math.isfinite(value) for value in angles):
+                    pan_tilt.command(*angles)
+                    requested_pan, requested_tilt = pan_tilt.pan_target, pan_tilt.tilt_target
+                    pan_model.set_value(requested_pan)
+                    tilt_model.set_value(requested_tilt)
+                return
+        if dock is not None and action in ("place_dock", "return_dock", "leave_dock"):
+            {"place_dock": pick_charging_dock, "return_dock": return_to_dock, "leave_dock": leave_dock}[action]()
+            return
+        actions = {
+            "drive": drive, "pause": pause, "interior": interior, "follow": follow, "overview": full_map,
+            "fit": fit_map, "undo": undo_waypoint, "all": lambda: select_waypoints(range(len(waypoints)), True),
+            "none": lambda: select_waypoints(range(len(waypoints)), False),
+            "door": lambda: add_landmark_waypoint("Open door"),
+            "extinguishers": lambda: add_landmark_waypoint("Extinguisher"),
+            "plan": plan_selected, "clear": clear_waypoints, "known_door": add_known_door,
+            "pick_door": place_door, "remove_scanned": pick_remove_scanned, "restore_scanned": restore_scanned,
+            "clear_obstacles": clear_obstacles, "person": lambda: pick_moving_actor("Person"),
+            "agv": lambda: pick_moving_actor("AGV"), "demo_traffic": add_demo_traffic,
+            "pause_traffic": toggle_traffic, "clear_traffic": clear_traffic,
+        }
+        if nav_enabled and action in {"waypoint", "start", "undo", "select", "clear", "known_door",
+                                      "pick_door", "heading", "settings", "repeat"}:
+            status.text = "Pause driving before editing waypoints or start."
+            return
+        if action in actions:
+            actions[action]()
+        elif action == "toggle":
+            models = {"mesh": mesh_toggle.model, "lidar": lidar_toggle.model, "clarity": clarity_toggle.model,
+                      "narrow": narrow_toggle.model, "adaptive": adaptive_gait, "compact": compact_stance}
+            name = command.get("name")
+            if isinstance(name, str) and models.get(name) is not None:
+                models[name].set_value(command.get("enabled") is True)
+        elif action == "orbit":
+            angle = command.get("angle")
+            if type(angle) in (int, float) and math.isfinite(angle):
+                orbit.model.set_value(float(np.clip(angle, -80., 80.)))
+        elif action == "repeat":
+            rounds = command.get("rounds")
+            if type(rounds) is int and 1 <= rounds <= 20:
+                repeat_count.set_value(rounds)
+                start_repeat()
+        elif action == "settings":
+            values = command.get("values")
+            if isinstance(values, dict):
+                save_drive_settings({**driving, **values})
+        elif action == "obstacle":
+            obstacle_type.model.get_item_value_model().set_value(int(command.get("shape") == "barrel"))
+            pick_obstacle()
+        elif action == "heading":
+            index, angle = command.get("index"), command.get("angle")
+            if (command.get("revision") == web_revision() and type(index) is int and index in waypoint_numbers()
+                    and (angle is None or (type(angle) in (int, float) and math.isfinite(angle)))):
+                stop()
+                if angle is None:
+                    waypoint_headings.pop(index, None)
+                else:
+                    waypoint_headings[index] = float(np.clip(angle, -180., 180.))
+                status.text = f"Waypoint {waypoint_numbers()[index]} heading updated."
+                draw_map()
+        elif action == "select":
+            index = command.get("index")
+            if command.get("revision") != web_revision() or type(index) is not int:
+                return
+            if index in door_segments:
+                select_waypoints((index, door_segments[index]), command.get("selected") is True)
+            elif index in waypoint_numbers():
+                select_waypoints((index,), command.get("selected") is True)
+        elif action in {"waypoint", "start", "camera", "zoom", "pan"}:
+            coordinates = [command.get(key) for key in ("x", "y")]
+            if not all(type(value) in (float, int) and math.isfinite(value) for value in coordinates):
+                return
+            relative = np.clip(np.asarray(coordinates, dtype=float), 0., 1.)
+            if action == "pan":
+                map_origin = np.clip(map_origin - np.asarray(coordinates) / map_zoom, 0., 1. - 1. / map_zoom)
+                draw_map()
+            elif action == "zoom":
+                delta = command.get("delta")
+                if delta in (-1, 1):
+                    zoom_map(relative, delta)
+            elif action == "camera":
+                show_map_point(map_world(relative))
+            elif action == "start":
+                request_start(map_world(relative))
+            else:
+                accept_pick(map_world(relative))
+
+    def encode_web_frame(pixels, width, height):
+        frame = Image.frombytes("RGBA", (width, height), pixels)
+        frame.thumbnail((1280, 800), Image.Resampling.BILINEAR)
+        output = io.BytesIO()
+        frame.convert("RGB").save(output, format="JPEG", quality=82)
+        web_panel.frame = (str(time.monotonic_ns()), output.getvalue())
+
+    def capture_web_frame(now):
+        global web_capture_pending, web_encode_job, web_frame_requested_at
+        elapsed = now - web_frame_requested_at
+        if ((web_capture_pending and elapsed < 1.) or elapsed < 1. / 15.
+                or (web_encode_job is not None and not web_encode_job.done())):
+            return
+        web_frame_requested_at = now
+        web_capture_pending = True
+
+        def captured(buffer, size, width, height, pixel_format):
+            global web_capture_pending, web_encode_job
+            if now != web_frame_requested_at:
+                return
+            try:
+                if width > 0 and height > 0 and size == width * height * 4:
+                    if type(buffer).__name__ == "PyCapsule":
+                        address = capsule_pointer(buffer, capsule_name(buffer))
+                        pixels = ctypes.string_at(address, size)
+                    else:
+                        pixels = bytes(buffer)
+                    web_encode_job = web_encoder.submit(encode_web_frame, pixels, width, height)
+            except (TypeError, ValueError) as error:
+                print(f"Web viewport capture failed: {error}", flush=True)
+            finally:
+                web_capture_pending = False
+
+        capture_viewport_to_buffer(viewport, captured)
+
+    def step_web_operator():
+        global web_updated_at, web_jog
+        for _ in range(8):
+            try:
+                command = web_panel.commands.get_nowait()
+            except Empty:
+                break
+            web_command(command)
+        now = time.monotonic()
+        if web_jog is not None and (now >= web_jog_deadline or nav_enabled):
+            end_jog()
+            web_jog = None
+        if now - web_panel.last_frame_request < 1.:
+            capture_web_frame(now)
+        if now - web_updated_at < .3:
+            return
+        web_updated_at = now
+        if dock is not None:
+            dock_ui.text = f"Dock {dock.state} · Battery {dock.battery:.0%} (sim)"
+        if status.text and (not web_events or web_events[0]["text"] != status.text):
+            web_events.insert(0, {"time": time.strftime("%H:%M:%S"), "text": status.text})
+            del web_events[18:]
+        numbers = waypoint_numbers()
+        rows = []
+        for index, (x, y) in enumerate(waypoints):
+            if index in numbers or index in door_segments:
+                name = waypoint_landmarks.get(index, ("웨이포인트",))[0] if index in numbers else "문 통과"
+                rows.append({"index": index, "number": numbers.get(index), "name": name, "x": x, "y": y,
+                             "selected": index not in excluded_waypoints, "heading": waypoint_headings.get(index)})
+        view_path = str(viewport.camera_path)
+        view_prim = stage.GetPrimAtPath(view_path)
+        view_eye = (list(UsdGeom.XformCache().GetLocalToWorldTransform(view_prim).ExtractTranslation())
+                    if view_prim else None)
+        web_panel.state = json.dumps({"robot": model_name, "active": nav_enabled, "ready": ros_map is not None,
+                                      "status": status.text, "rows": rows, "revision": web_revision(),
+                                      "events": web_events, "jogging": jog_held,
+                                      "pose": [*tuple(xyz.Get())[:2], yaw.Get()],
+                                      "motion": web_motion, "lidar_hits": len(lidar_cloud) if lidar_3d else len(lidar_hits),
+                                      "dock": None if dock is None else {
+                                          "pose": dock.pose, "state": dock.state, "battery": dock.battery,
+                                          "contact": dynamics.dock_contact(), "height": float(dynamics.data.qpos[2]),
+                                      },
+                                      "tools": {
+                                          "mesh": mesh_toggle.model.as_bool, "lidar": lidar_toggle.model.as_bool,
+                                          "clarity": clarity_toggle.model.as_bool, "narrow": narrow_mode,
+                                          "adaptive": None if adaptive_gait is None else adaptive_gait.as_bool,
+                                          "compact": None if compact_stance is None else compact_stance.as_bool,
+                                          "orbit": orbit.model.as_float, "traffic": traffic.running,
+                                          "settings": driving, "fields": drive_settings.FIELDS,
+                                      },
+                                      "view": {"path": view_path, "eye": view_eye,
+                                               "target": None if view_target is None else view_target.tolist()},
+                                      "camera": None if pan_tilt is None else {
+                                          "pan": round(pan_tilt.pan, 1), "tilt": round(pan_tilt.tilt, 1),
+                                          "panTarget": pan_tilt.pan_target, "tiltTarget": pan_tilt.tilt_target,
+                                      }}).encode()
+    if ros_mode and dock is not None and os.environ.get("S20_TEST_DOCK"):
+        set_pose([7.15, -4.45, math.pi / 2])
+        deadline = time.monotonic() + 45.
+        while ros_map is None and time.monotonic() < deadline:
+            step_ros()
+            app.update()
+        initial_battery = dock.battery
+        return_to_dock()
+        assert dock.state == "returning", status.text
+        deadline = time.monotonic() + 90.
+        while dock.state != "blocked" and dock.battery < initial_battery + .02 and time.monotonic() < deadline:
+            step_ros()
+            if web_panel is not None:
+                step_web_operator()
+            app.update()
+        assert dock.state == "charging" and dock.battery >= initial_battery + .02, (status.text, xyz.Get())
+        position = np.asarray(tuple(xyz.Get())[:2])
+        assert np.linalg.norm(position - dock.center) <= .075, (position, dock.center)
+        assert dynamics.dock_contact() and dynamics.data.qpos[2] < .26
+        print(f"Dock verified: loaded belly contact, base height={dynamics.data.qpos[2]:.3f} m, "
+              f"pose={position.tolist()}, simulated battery={dock.battery:.1%}", flush=True)
+        leave_dock()
+        deadline = time.monotonic() + 45.
+        while dock.state in {"standing_up", "undocking"} and time.monotonic() < deadline:
+            step_ros()
+            if web_panel is not None:
+                step_web_operator()
+            app.update()
+        position = np.asarray(tuple(xyz.Get())[:2])
+        assert dock.state == "ready" and np.linalg.norm(position - dock.staging) <= .075, (status.text, position)
+        assert not dynamics.dock_contact() and dynamics.data.qpos[2] >= .47
+        print(f"Undock verified: standing height={dynamics.data.qpos[2]:.3f} m, "
+              f"staging pose={position.tolist()}", flush=True)
+    if ros_mode and os.environ.get("S20_TEST_WAYPOINT_RECOVERY"):
+        set_pose([5.65, -16.35, -math.pi])
+        waypoints.extend([[5.65, -16.35], [6.02, -14.90]])
+        deadline = time.monotonic() + 45.
+        while ros_map is None and time.monotonic() < deadline:
+            step_ros()
+            app.update()
+        drive()
+        reversing = replanned = False
+        rear_distance = 0.
+        deadline = time.monotonic() + 80.
+        while nav_enabled and time.monotonic() < deadline:
+            step_ros()
+            if web_panel is not None:
+                step_web_operator()
+            app.update()
+            reversing |= "reversing on clear rear clearance" in status.text
+            if reversing and not replanned:
+                rear_distance = max(rear_distance, xyz.Get()[0] - 5.65)
+                replanned = ("recovery complete; replanning" in status.text
+                             or status.text == "Rotating in place before waypoint 2.")
+        position = np.asarray(tuple(xyz.Get())[:2])
+        assert reversing and replanned and rear_distance >= .32 and status.text == "Nav2 reached all waypoints.", (
+            reversing, replanned, rear_distance, status.text)
+        assert np.linalg.norm(position - waypoints[-1]) <= driving["goal_xy"], position
+        print(f"Waypoint recovery verified: reversed {rear_distance:.2f} m, replanned, "
+              f"reached next waypoint at {position.tolist()}",
+              flush=True)
+        clear_waypoints()
+    if ros_mode and os.environ.get("S20_TEST_WAYPOINT_SELECTION"):
+        set_pose([7.15, -4.45, math.pi / 2])
+        waypoints.append([3.0, -.3])
+        assert append_door_lane(known_door)
+        waypoints.extend([[7.15, -3.65], [7.15, -2.55]])
+        draw_map()
+        assert waypoint_numbers() == {0: 1, 3: 2, 4: 3}
+        root = "/World/WaypointMarkers"
+        assert stage.GetPrimAtPath(root + "/Waypoint_3/Number")
+        assert stage.GetPrimAtPath(root + "/Door_2/Pointer")
+        assert not stage.GetPrimAtPath(root + "/Door_2/Number")
+        show_waypoint_list()
+        app.update()
+        select_waypoints((0, 1, 2), False)
+        assert selected_route() == ([[7.15, -3.65], [7.15, -2.55]], {}, {}, [2, 3])
+        deadline = time.monotonic() + 45.
+        while ros_map is None and time.monotonic() < deadline:
+            step_ros()
+            app.update()
+        drive()
+        assert ros_goal is not None and ros_goal["waypoint_labels"] == [2, 3], status.text
+        reached_two = False
+        deadline = time.monotonic() + 90.
+        while nav_enabled and time.monotonic() < deadline:
+            step_ros()
+            app.update()
+            reached_two |= status.text == "Reached waypoint 2."
+        assert status.text == "Nav2 reached all waypoints." and reached_two, status.text
+        position = np.asarray(tuple(xyz.Get())[:2])
+        assert np.linalg.norm(position - waypoints[-1]) <= driving["goal_xy"], position
+        print(f"Waypoint list test passed: selected 2 and 3, skipped 1 and unnumbered door, final {position.tolist()}",
+              flush=True)
+        clear_waypoints()
+    if ros_mode and os.environ.get("S20_TEST_LANDMARKS"):
+        set_pose([3., -1., 0.])
+        for kind in ("Extinguisher", "Open door"):
+            add_landmark_waypoint(kind)
+            expected_minimum = 2 if kind == "Extinguisher" else 1
+            assert len(waypoints) >= expected_minimum, status.text
+            for i, (_, target) in waypoint_landmarks.items():
+                offset = target - waypoints[i]
+                assert .89 <= np.linalg.norm(offset) <= 1.51, offset
+                heading = math.atan2(offset[1], offset[0])
+                assert abs(math.remainder(heading - math.radians(waypoint_headings[i]), 2 * math.pi)) < .001
+            print(f"{kind} landmark waypoints verified: {len(waypoints)}", flush=True)
+            if kind == "Extinguisher":
+                count = len(waypoints)
+                add_landmark_waypoint(kind)
+                assert len(waypoints) == count, status.text
+            clear_waypoints()
     if ros_mode and os.environ.get("S20_TEST_WAYPOINT_MARKERS"):
         root = "/World/WaypointMarkers"
         for point in ([4.34, -3.69], [6.9, -3.69]):
@@ -1667,16 +2617,26 @@ try:
             step_ros()
             app.update()
         assert ros_map is not None, "Door transit test: SLAM map unavailable"
-        add_known_door()
-        assert door_segments == {0: 1}, status.text
+        automatic_door = bool(os.environ.get("S20_TEST_AUTOMATIC_DOOR"))
+        if automatic_door:
+            waypoints.extend([[3.95, -3.75], [7.20, -3.69]])
+        else:
+            add_known_door()
+            assert door_segments == {0: 1}, status.text
         waypoint_transition = bool(os.environ.get("S20_TEST_WAYPOINT_TRANSITION"))
         if waypoint_transition:
             waypoints.extend([[7.15, -2.35], [7.15, -4.65]])
         print(f"Door transit test waypoints: {waypoints}", flush=True)
         drive()
+        if automatic_door:
+            assert not door_segments and ros_goal is not None, status.text
+            assert [pose[4] for pose in ros_goal["poses"]].count("door_entry") == 1
+            assert [pose[4] for pose in ros_goal["poses"]].count("door_exit") == 1
         deadline = time.monotonic() + (180. if waypoint_transition else 125.)
         while time.monotonic() < deadline and status.text != "Nav2 reached all waypoints.":
             step_ros()
+            if web_panel is not None:
+                step_web_operator()
             app.update()
             if status.text.startswith("Waypoint ") or "outside" in status.text or "unavailable" in status.text:
                 break
@@ -1685,6 +2645,8 @@ try:
         assert status.text == "Nav2 reached all waypoints."
         tolerance = driving["goal_xy"] if waypoint_transition else .15
         assert np.linalg.norm(position - waypoints[-1]) <= tolerance
+        if automatic_door:
+            clear_waypoints()
     if ros_mode and os.environ.get("S20_TEST_MOVING_TRAFFIC"):
         test_pose = (7.15, -2.35, -math.pi / 2)
         set_pose(test_pose)
@@ -1713,20 +2675,51 @@ try:
             step_ros()
             app.update()
         assert ros_map is not None
-        waypoints.extend([[3.0, .25], [4.25, .25]])
-        drive()
-        rounded = False
-        furthest_x = 3.0
-        deadline = time.monotonic() + 45.
-        while nav_enabled and time.monotonic() < deadline:
-            step_ros()
-            app.update()
-            rounded |= status.text.startswith("Following straight line and rounded corner")
-            furthest_x = max(furthest_x, xyz.Get()[0])
-        assert rounded and status.text == "Nav2 reached all waypoints.", status.text
-        assert 4.17 <= xyz.Get()[0] <= furthest_x <= 4.29, xyz.Get()
-        print(f"Rounded corner and forward waypoint handoff verified: final {xyz.Get()}.", flush=True)
-        clear_waypoints()
+        runs = int(os.environ["S20_TEST_ROUNDED"])
+        for run in range(1, runs + 1):
+            set_pose([3.0, -1., math.pi / 2])
+            deadline = time.monotonic() + 1.
+            while time.monotonic() < deadline:
+                step_ros()
+                app.update()
+            waypoints.extend([[3.0, .25], [4.25, .25]])
+            drive()
+            rounded = False
+            furthest_x = 3.0
+            stopped_to_align = False
+            spin_started = None
+            longest_spin = 0.
+            spin_command = None
+            deadline = time.monotonic() + 60.
+            while nav_enabled and time.monotonic() < deadline:
+                step_ros()
+                app.update()
+                rounded |= status.text.startswith("Following straight line and rounded corner")
+                stopped_to_align |= status.text.startswith("Rotating in place before waypoint 2.")
+                if dynamics is not None:
+                    x, y, _, forward, turning = dynamics.state()
+                    now = time.monotonic()
+                    if y > -.60 and x < 4.10 and abs(forward) < .025 and abs(turning) > .12:
+                        if spin_started is None:
+                            spin_started = now
+                        if now - spin_started > longest_spin:
+                            longest_spin = now - spin_started
+                            spin_command = (x, y, *ros_command)
+                    else:
+                        spin_started = None
+                furthest_x = max(furthest_x, xyz.Get()[0])
+            position = np.asarray(tuple(xyz.Get())[:2])
+            error = np.linalg.norm(position - waypoints[-1])
+            print(f"Rounded corner run {run}/{runs}: {status.text} rounded={rounded}, "
+                  f"position={position.tolist()}, error={error:.3f} m, furthest_x={furthest_x:.3f}, "
+                  f"stopped_to_align={stopped_to_align}, longest_spin={longest_spin:.3f} s, "
+                  f"spin_command={spin_command}", flush=True)
+            assert rounded and status.text == "Nav2 reached all waypoints.", status.text
+            if dynamics is not None:
+                assert not stopped_to_align, "The robot stopped to realign after the corner."
+                assert longest_spin < .15, "The robot rotated without rolling through the corner."
+            assert error <= driving["goal_xy"], position
+            clear_waypoints()
     if ros_mode and (os.environ.get("S20_TEST_STRAIGHT") or os.environ.get("S20_TEST_LINE_REFERENCE")):
         start_xy = [7.15, -2.35]
         set_pose([*start_xy, -math.pi / 2 + .18])
@@ -1987,7 +2980,10 @@ try:
             step_ros()
             app.update()
         if (xyz.Get() - origin).GetLength() >= .25:
-            print(f"Nav2 velocity moved MoMa: {origin} -> {xyz.Get()}", flush=True)
+            print(f"Nav2 velocity moved {model_name}: {origin} -> {xyz.Get()}", flush=True)
+        if os.environ.get("S20_TEST_MULTI_ARRIVAL"):
+            assert status.text == "Nav2 reached all waypoints.", status.text
+            print(f"{model_name} multi-waypoint mission complete", flush=True)
         else:
             print(f"Nav2 movement test inconclusive: {status.text}", flush=True)
         stop()
@@ -2045,16 +3041,29 @@ try:
         clear_waypoints()
         set_pose([*start_xy, 0])
         draw_map()
+    payload_updated_at = time.monotonic()
     while app.is_running():
         if ros_mode:
             step_ros()
         else:
             step_drive()
         orient_waypoint_labels()
+        if pan_tilt is not None:
+            now = time.monotonic()
+            pan_tilt.update(min(now - payload_updated_at, .1))
+            payload_updated_at = now
+        if web_panel is not None:
+            step_web_operator()
         app.update()
 except Exception:
     traceback.print_exc(file=sys.stdout)
     sys.stdout.flush()
     raise
 finally:
+    if web_panel is not None:
+        web_panel.close()
     app.close()
+    if web_encoder is not None:
+        web_encoder.shutdown()
+    if sim_trace is not None:
+        sim_trace.close()

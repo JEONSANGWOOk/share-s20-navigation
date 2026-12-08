@@ -66,6 +66,8 @@ class ConnectionWindow:
         toolbar = ttk.Frame(body)
         toolbar.pack(fill="x", pady=(0, 8))
         for label, command in (("프로필 열기", self.open_profile), ("다른 이름으로 저장", self.save_profile),
+                               ("MoMa 예시", lambda: self.load_profile(EXAMPLE)),
+                               ("M20 예시", lambda: self.load_profile(ROOT / "m20-hardware.example.json")),
                                ("ROS 토픽 검색", self.discover)):
             ttk.Button(toolbar, text=label, command=command).pack(side="left", padx=(0, 6))
 
@@ -127,20 +129,23 @@ class ConnectionWindow:
     def open_profile(self):
         filename = filedialog.askopenfilename(filetypes=[("로봇 프로필", "*.json")])
         if filename:
-            try:
-                values = json.loads(Path(filename).read_text(encoding="utf-8-sig"))
-                if not isinstance(values, dict) or values.keys() - self.defaults.keys():
-                    raise ValueError("지원하지 않는 프로필 항목이 있습니다.")
-                if values.get("urdf_file"):
-                    urdf = Path(filename).parent / values["urdf_file"]
-                    if urdf.is_file():
-                        values["urdf_file"] = str(urdf.resolve())
-                for key, value in (self.defaults | values).items():
-                    self.variables[key].set(value)
-                self.profile = Path(filename)
-                self.profile_name.set(self.profile.name)
-            except (OSError, ValueError) as error:
-                messagebox.showerror("프로필 열기", str(error))
+            self.load_profile(Path(filename))
+
+    def load_profile(self, path):
+        try:
+            values = json.loads(path.read_text(encoding="utf-8-sig"))
+            if not isinstance(values, dict) or values.keys() - self.defaults.keys():
+                raise ValueError("지원하지 않는 프로필 항목이 있습니다.")
+            if values.get("urdf_file"):
+                urdf = path.parent / values["urdf_file"]
+                if urdf.is_file():
+                    values["urdf_file"] = str(urdf.resolve())
+            for key, value in (self.defaults | values).items():
+                self.variables[key].set(value)
+            self.profile = path
+            self.profile_name.set(path.name)
+        except (OSError, ValueError) as error:
+            messagebox.showerror("프로필 열기", str(error))
 
     def save_profile(self):
         filename = filedialog.asksaveasfilename(defaultextension=".json", initialfile="moma-hardware.local.json",

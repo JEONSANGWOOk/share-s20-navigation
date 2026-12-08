@@ -5,6 +5,7 @@ import xml.etree.ElementTree as ET
 
 import yaml
 from drive_settings import CORRIDOR_INFLATION, MAX_FORWARD_SPEED
+from robot_profile import footprint as simulator_footprint, robot_name
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription, LaunchService
 from launch.actions import ExecuteProcess, IncludeLaunchDescription, SetEnvironmentVariable, TimerAction
@@ -16,8 +17,9 @@ NAV = Path(get_package_share_directory("nav2_bringup"))
 SLAM = Path(get_package_share_directory("slam_toolbox"))
 
 def materialize(hardware=None):
+    m20_simulation = hardware is None and robot_name() == "m20"
     config = yaml.safe_load((NAV / "params/nav2_params.yaml").read_text(encoding="utf8"))
-    footprint = "[[0.52,0.35],[0.52,-0.35],[-0.52,-0.35],[-0.52,0.35]]"
+    footprint = simulator_footprint()
     for costmap in ("local_costmap", "global_costmap"):
         params = config[costmap][costmap]["ros__parameters"]
         params.pop("robot_radius", None)
@@ -101,6 +103,12 @@ def materialize(hardware=None):
             use_rotate_to_heading=True, rotate_to_heading_angular_vel=.35,
             max_angular_accel=.85, min_approach_linear_velocity=.08,
         )
+        if m20_simulation:
+            controller["controller_plugins"].append("ContinuousCorner")
+            controller["ContinuousCorner"] = dict(
+                controller["RoundedWaypoint"], use_rotate_to_heading=False, desired_linear_vel=.16,
+                lookahead_dist=.25,
+            )
     controller["goal_checker_plugins"].append("door_goal_checker")
     controller["door_goal_checker"] = {
         "plugin": "nav2_controller::SimpleGoalChecker",
@@ -148,6 +156,9 @@ def materialize(hardware=None):
     collision = config["collision_monitor"]["ros__parameters"]
     collision["base_frame_id"] = "base_link"
     collision["enable_stamped_cmd_vel"] = False
+    if m20_simulation:
+        # The simulated LaserScan is an instantaneous sample in a static laser frame.
+        collision["base_shift_correction"] = False
     for name in ("behavior_server", "velocity_smoother"):
         config[name]["ros__parameters"]["enable_stamped_cmd_vel"] = False
     config["behavior_server"]["ros__parameters"].update(
@@ -174,6 +185,8 @@ def materialize(hardware=None):
         "use_sim_time": False,
     })
     build = ROOT / ".ros-config"
+    if m20_simulation:
+        build /= "m20"
     if hardware is not None:
         from moma_hardware import INPUT_COMMAND
 
