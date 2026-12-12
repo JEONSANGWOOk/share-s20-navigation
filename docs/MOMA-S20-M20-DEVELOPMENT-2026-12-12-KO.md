@@ -38,6 +38,7 @@ MoMa는 SEER AMR과 FAIRINO FR5를 연결해 이동 후 조작까지 수행하�
 
 ## 관련 문서
 
+- [2026년 12월 12일 개발일지](DEVELOPMENT-LOG-2026-12-12-KO.md)
 - [MoMa 기술 문서](https://github.com/JEONSANGWOOk/MOMA/tree/main/docs)
 - [S20 주행 알고리즘과 로그](../NAVIGATION.md)
 - [M20 물리·센서·실기 연결](../M20.md)
