@@ -1,5 +1,7 @@
 # SHARE S20 Navigation
 
+[MoMa·S20·M20 개발 현황과 로드맵](docs/MOMA-S20-M20-DEVELOPMENT-2026-12-12-KO.md)
+
 ## M20 라인트레이싱
 
 `Start-S20-SLAM-Nav2.bat m20`으로 시뮬레이션을 시작한 뒤 `Start-S20-Web.bat`으로 관제를 엽니다. 라인트레이싱 모드에서 2D 지도에 테이프를 그리고, 테이프 위에 웨이포인트를 지정한 뒤 주행을 시작합니다. 닫힌 코스는 반복 주행에 사용할 수 있습니다.
