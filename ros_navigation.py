@@ -25,7 +25,7 @@ from rclpy.parameter import Parameter
 from rclpy.parameter_client import AsyncParameterClient
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
 from rclpy.time import Time
-from sensor_msgs.msg import BatteryState, JointState, LaserScan, PointCloud2, PointField
+from sensor_msgs.msg import BatteryState, Image, JointState, LaserScan, PointCloud2, PointField
 from slam_toolbox.srv import Reset
 from std_msgs.msg import String
 from visualization_msgs.msg import Marker, MarkerArray
@@ -142,9 +142,16 @@ class NavigationBridge(Node):
             name: self.create_publisher(PointCloud2, f"/s20/m20/lidar/{name}/points", qos_profile_sensor_data)
             for name in ("front", "rear")
         } if self.is_m20 else {}
+        self.camera_images = {
+            name: self.create_publisher(Image, f"/s20/m20/camera/{name}/image_raw", qos_profile_sensor_data)
+            for name in ("front", "rear")
+        } if self.is_m20 else {}
         self.dock_published_at = 0.
         self.nav_map_pub = self.create_publisher(
             OccupancyGrid, "/s20/nav_map", QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
+        )
+        self.line_tape_pub = self.create_publisher(
+            Path, "/s20/line_tape", QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
         )
         self.tf_pub = TransformBroadcaster(self)
         self.static_pub = StaticTransformBroadcaster(self)
@@ -185,6 +192,8 @@ class NavigationBridge(Node):
         self.rounded_corner = False
         self.rviz_goal = False
         self.rviz_seed_path = None
+        self.rviz_alignment_path = None
+        self.goal_position_retried = False
         self.rviz_replanned = False
         self.rviz_path_tracking = False
         self.navigator_path_tracking = False
@@ -406,16 +415,22 @@ class NavigationBridge(Node):
             self.recovery_pose is not None or self.reverse_increases_side_clearance()
         ):
             clearances = (*clearances[:2], math.inf)
-        following_line = self.rviz_path_tracking or self.straight_waypoint is not None
+        rviz_heading_override = self.rviz_path_tracking and not (self.is_m20 and not self.narrow)
+        following_line = rviz_heading_override or (self.straight_waypoint is not None and not self.is_m20)
         if (not m20_approach and following_line and self.active_path_geometry is not None and self.door_turn_target is None
                 and linear > .05 and abs(angular) <= .35 and min(clearances) > .45):
             correction = self.straight_heading_command()
             if correction is not None:
                 angular = correction
         requested = (linear, angular)
+        forward_limit, reverse_limit, turn_limit = drive_settings.limits(self.driving, self.narrow)
+        linear = max(-reverse_limit, min(forward_limit, linear))
+        angular = max(-turn_limit, min(turn_limit, angular))
+        capped = (linear, angular)
         linear, angular = limit_obstacle_velocity(linear, angular, clearances)
-        decision = ("obstacle_stop" if requested != (0., 0.) and (linear, angular) == (0., 0.)
-                    else "front_slowdown" if linear != requested[0] else "pass")
+        decision = ("obstacle_stop" if capped != (0., 0.) and (linear, angular) == (0., 0.)
+                    else "front_slowdown" if linear != capped[0]
+                    else "drive_settings_limit" if capped != requested else "pass")
         front, rear, side = clearances
         stop_distance = drive_settings.OBSTACLE_STOP_M
         reasons = []
@@ -436,7 +451,9 @@ class NavigationBridge(Node):
                          thresholds_m={"stop": drive_settings.OBSTACLE_STOP_M, "slow": drive_settings.FRONT_SLOWDOWN_M},
                          scan="door_obstacles" if door_passage and self.door_obstacle_clearances is not None else "full")
         self.send({"type": "velocity", "linear": linear, "angular": angular,
-                   "turn_heading": self.door_turn_target, "door_passage": door_passage})
+                   "turn_heading": self.door_turn_target, "door_passage": door_passage,
+                   "waypoint_pivot": self.is_m20 and not self.narrow and not self.active_door_stage
+                   and self.door_turn_target is not None})
 
     def publish_mode(self):
         if self.defer_goal and self.targets:
@@ -448,8 +465,8 @@ class NavigationBridge(Node):
         limit = SpeedLimit()
         limit.header.stamp = self.get_clock().now().to_msg()
         limit.speed_limit = drive_settings.limits(self.driving, self.narrow)[0]
-        if self.rounded_corner:
-            limit.speed_limit = min(limit.speed_limit, .16 if self.rounded_corner == 2 else .40)
+        if self.rounded_corner == 1:
+            limit.speed_limit = min(limit.speed_limit, .40)
         limit.percentage = False
         self.trace_publish(self.speed_limit, limit, every=1.)
         if self.narrow != self.applied_narrow and not self.mode_futures:
@@ -628,7 +645,12 @@ class NavigationBridge(Node):
                 and self.goal_handle is not None and not (self.straight_blocked or self.straight_arrived)):
             gx, gy, heading = self.straight_waypoint
             remaining, lateral = rotate(gx - x, gy - y, -heading)
-            if remaining <= .04 and abs(lateral) <= .08:
+            if self.is_m20:
+                tolerance = min(.08, self.driving["goal_xy"])
+                reached = remaining <= min(.04, tolerance * .5) and math.hypot(remaining, lateral) <= tolerance
+            else:
+                reached = remaining <= .04 and abs(lateral) <= .08
+            if reached:
                 self.straight_arrived = True
                 self.velocity(Twist())
                 self.cancel_action(self.goal_handle, "straight_target_reached", remaining_m=remaining, lateral_m=lateral)
@@ -784,7 +806,9 @@ class NavigationBridge(Node):
             self.finish_route("SLAM has not published map -> odom yet.")
             return
         self.active_route_target = self.targets.pop(0)
+        self.rviz_alignment_path = None
         if not retry:
+            self.goal_position_retried = False
             self.recovery_attempted = False
             self.rviz_replanned = False
             self.detour.clear()
@@ -809,7 +833,7 @@ class NavigationBridge(Node):
                 and self.reverse_increases_side_clearance() and self.try_back_out()):
             return
         if not retry and not self.active_door_stage and self.odom_pose is not None and (self.rviz_goal or not self.narrow):
-            if (not explicit and self.targets and not any(self.targets[0][4:5])
+            if (not self.is_m20 and not explicit and self.targets and not any(self.targets[0][4:5])
                     and self.try_rounded_waypoint(x, y, transform)):
                 return
             if math.dist(self.odom_pose[:2], (x, y)) <= min(.08, self.driving["goal_xy"]):
@@ -1089,7 +1113,7 @@ class NavigationBridge(Node):
             command.linear.x = -min(self.driving["reverse"], .08, (distance - traveled) * 1.5)
             self.velocity(command)
 
-    def align_to_waypoint_path(self, path):
+    def waypoint_path_heading(self, path):
         start = path.poses[0].pose.position
         sample = path.poses[-1].pose.position
         for pose in path.poses[1:]:
@@ -1098,16 +1122,16 @@ class NavigationBridge(Node):
                 sample = point
                 break
         if math.hypot(sample.x - start.x, sample.y - start.y) < .12:
-            self.start_waypoint_motion()
-            return
+            return None
+        return math.atan2(sample.y - start.y, sample.x - start.x) - yaw(self.map_transform().rotation)
+
+    def align_to_waypoint_path(self, path):
         try:
-            rotation = yaw(self.map_transform().rotation)
+            heading = self.waypoint_path_heading(path)
         except TransformException:
             self.finish_route("SLAM pose unavailable while aligning with the next waypoint.")
             return
-        heading = math.atan2(sample.y - start.y, sample.x - start.x) - rotation
-        error = abs(math.remainder(heading - self.odom_pose[2], 2 * math.pi))
-        if error >= math.radians(40.):
+        if heading is not None and abs(math.remainder(heading - self.odom_pose[2], 2 * math.pi)) >= math.radians(40.):
             self.start_door_turn(heading)
         else:
             self.start_waypoint_motion()
@@ -1246,12 +1270,25 @@ class NavigationBridge(Node):
         headings.append(headings[-1])
         return self.make_drive_path(sampled, headings, transform)
 
-    def send_rviz_path(self, path):
+    def send_rviz_path(self, path, *, aligned=False):
+        if self.is_m20 and not aligned:
+            try:
+                heading = self.waypoint_path_heading(path)
+            except TransformException:
+                self.finish_route("SLAM pose unavailable while aligning with the RViz path.")
+                return
+            if heading is not None and abs(math.remainder(heading - self.odom_pose[2], 2 * math.pi)) >= math.radians(40.):
+                self.rviz_alignment_path = path
+                self.send({"type": "status", "text": "Aligning M20 with the next RViz path segment."})
+                self.start_door_turn(heading)
+                return
         self.waypoint_goal = None
         self.rviz_path_tracking = True
         self.trace_publish(self.straight_path_pub, path)
         self.show_active_path(path)
         controller = "ForwardNarrow" if self.narrow else "FollowPath"
+        if self.is_m20 and not self.narrow:
+            controller = "M20RvizTrack"
         request = FollowPath.Goal(path=path, controller_id=controller,
                                   goal_checker_id="position_goal_checker", progress_checker_id="waypoint_progress")
         self.goal_request = self.trace_action(self.narrow_controller, request)
@@ -1311,7 +1348,11 @@ class NavigationBridge(Node):
                 x, y, heading = self.straight_waypoint
                 px, py, _ = self.odom_pose
                 remaining, _ = rotate(x - px, y - py, -heading)
-                self.request_straight_drive(remaining, .35 if self.detour else .65, narrow=self.narrow)
+                speed_limit = drive_settings.MAX_FORWARD_SPEED if self.is_m20 else .65
+                self.request_straight_drive(remaining, .35 if self.detour else speed_limit, narrow=self.narrow)
+            elif self.rviz_alignment_path is not None:
+                path, self.rviz_alignment_path = self.rviz_alignment_path, None
+                self.send_rviz_path(path, aligned=True)
             elif self.waypoint_goal is not None:
                 self.start_waypoint_motion()
             elif self.door_approach_distance is None:
@@ -1388,11 +1429,11 @@ class NavigationBridge(Node):
         self.request_straight_drive(math.hypot(forward, lateral), .10)
 
     def request_straight_drive(self, distance, speed_limit, narrow=True):
-        speed = min(drive_settings.limits(self.driving, narrow)[0], speed_limit)
+        speed = min(drive_settings.limits(drive_settings.DEFAULTS, narrow)[0], speed_limit)
         request = DriveOnHeading.Goal()
         request.target.x = float(distance)
         request.speed = float(speed)
-        request.time_allowance.sec = math.ceil(distance / speed + 8.)
+        request.time_allowance.sec = math.ceil(distance / drive_settings.FIELDS["forward"][2] + 8.)
         self.goal_request = self.trace_action(self.straight_drive, request)
         self.goal_request.add_done_callback(self.on_goal)
 
@@ -1411,15 +1452,39 @@ class NavigationBridge(Node):
             self.door_exit_deadline = None
             self.velocity(Twist())
             self.complete_waypoint()
-        elif (time.monotonic() >= self.door_exit_deadline or forward <= 0. or abs(lateral) > .06
-              or abs(yaw_error) > math.radians(3.) or clearances is None):
-            self.velocity(Twist())
-            self.finish_route("Door transit stopped: could not complete the surveyed straight segment.")
+            return
+
+        # A small heading drift at the corridor end can be corrected while
+        # rolling if the remaining segment still fits the scanned footprint.
+        correcting_exit = (
+            self.is_m20 and .04 < forward <= .30 and abs(lateral) <= .06
+            and math.radians(3.) < abs(yaw_error) <= math.radians(6.)
+            and clearances is not None and min(clearances) > drive_settings.OBSTACLE_STOP_M
+            and clear_straight_segment((px, py), (x, y), self.narrow_footprints,
+                                       minimum_length=.04) is not None
+        )
+        if time.monotonic() >= self.door_exit_deadline:
+            reason = "exit time limit"
+        elif clearances is None:
+            reason = "obstacle scan unavailable"
+        elif forward <= 0. or abs(lateral) > .06:
+            reason = "outside the surveyed exit line"
+        elif abs(yaw_error) > math.radians(3.) and not correcting_exit:
+            reason = "heading outside the safe correction range"
         else:
             command = Twist()
-            command.linear.x = min(.10, drive_settings.limits(self.driving, True)[0], forward)
-            command.angular.z = max(-.04, min(.04, 2. * error))
+            command.linear.x = min(.07 if correcting_exit else .10,
+                                   drive_settings.limits(self.driving, True)[0], forward)
+            angular_limit = .10 if correcting_exit else .04
+            command.angular.z = max(-angular_limit, min(angular_limit, 2. * error))
+            if correcting_exit:
+                self.trace_event("door_exit_heading_correction", every=.5,
+                                 forward_m=forward, yaw_error_rad=yaw_error)
             self.velocity(command)
+            return
+
+        self.velocity(Twist())
+        self.finish_route(f"Door transit stopped: {reason}.")
 
     def step_m20_runup(self):
         x, y, heading, deadline = self.m20_runup
@@ -1724,6 +1789,18 @@ class NavigationBridge(Node):
             self.finish_route(f"{self.waypoint_title()}: {message}")
 
     def complete_waypoint(self):
+        if self.is_m20 and not self.active_door_stage and self.active_route_target is not None:
+            error = math.dist(self.odom_pose[:2], self.active_route_target[:2])
+            if error > self.driving["goal_xy"]:
+                self.trace_event("goal_position_outside_tolerance", error_m=error,
+                                 tolerance_m=self.driving["goal_xy"], retry=self.goal_position_retried)
+                if self.goal_position_retried:
+                    self.finish_route(f"{self.waypoint_title()}: stopped {error:.2f} m from the goal.")
+                    return
+                self.goal_position_retried = True
+                self.retry_active_waypoint("goal position outside tolerance; replanning once.",
+                                           clearance_route=True)
+                return
         self.trace_event("stage_completed", index=self.route_index, stage=self.active_door_stage or "waypoint",
                          target=self.active_route_target, pose=self.odom_pose)
         self.route_index += 1
@@ -1742,6 +1819,7 @@ class NavigationBridge(Node):
         self.recovery_pose = None
         self.m20_entry_deadline = None
         self.rviz_seed_path = None
+        self.rviz_alignment_path = None
         self.navigator_path_tracking = False
         self.side_escape = False
         self.rviz_path_tracking = False
@@ -1762,6 +1840,7 @@ class NavigationBridge(Node):
         self.recovery_pose = None
         self.m20_entry_deadline = None
         self.rviz_seed_path = None
+        self.rviz_alignment_path = None
         self.navigator_path_tracking = False
         self.show_active_path(Path())
         self.side_escape = False
@@ -1804,6 +1883,34 @@ class NavigationBridge(Node):
                 continue
             message = json.loads(data)
             kind = message["type"]
+            if kind == "line_camera_image":
+                direction = message["direction"]
+                publisher = self.camera_images.get(direction)
+                if publisher is not None:
+                    image = Image()
+                    image.header.frame_id = f"m20_{direction}_camera_optical_frame"
+                    image.header.stamp.sec, image.header.stamp.nanosec = divmod(message["stamp_ns"], 1_000_000_000)
+                    image.width, image.height = message["width"], message["height"]
+                    image.encoding = "rgb8"
+                    image.step = image.width * 3
+                    pixels = zlib.decompress(base64.b64decode(message["rgb"]))
+                    if len(pixels) == image.height * image.step:
+                        image.data = array("B", pixels)
+                        self.trace_publish(publisher, image, {"width": image.width, "height": image.height,
+                                                             "encoding": image.encoding}, every=1.)
+                continue
+            if kind == "line_tape":
+                path = Path()
+                path.header.frame_id = "odom"
+                path.header.stamp = self.get_clock().now().to_msg()
+                for x, y in message["points"]:
+                    point = PoseStamped()
+                    point.header = path.header
+                    point.pose.position.x, point.pose.position.y = float(x), float(y)
+                    point.pose.orientation.w = 1.
+                    path.poses.append(point)
+                self.trace_publish(self.line_tape_pub, path, {"points": len(path.poses)}, every=1.)
+                continue
             if kind == "telemetry":
                 if "drive_settings" in message:
                     self.driving = drive_settings.validate(message["drive_settings"])

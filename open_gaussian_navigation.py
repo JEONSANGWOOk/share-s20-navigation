@@ -20,8 +20,9 @@ import robot_profile
 from navigation_trace import NavigationTrace
 
 ROOT = Path(__file__).parent
+GAUSSIAN_RENDERER = "RealTimePathTracing"
 app = SimulationApp({
-    "headless": False, "renderer": "RaytracedLighting",
+    "headless": False, "renderer": GAUSSIAN_RENDERER,
     "width": 0, "height": 0, "window_width": 1920, "window_height": 1080,
 })
 web_panel = None
@@ -71,6 +72,22 @@ try:
     robot_profile.prepare_selected_robot()
     model_name = "M20" if robot_profile.robot_name() == "m20" else "MoMa"
     dynamics = None
+    line_tracer = None
+    line_mode = "autonomous"
+    line_direction = "front"
+    tape_controls = []
+    tape_points = None
+    line_waypoints = []
+    tape_courses = {}
+    active_tape = None
+    next_tape_id = 1
+    line_lap_gates = None
+    line_lap_gate = 0
+    line_laps = line_lap_count = 0
+    line_publish_at = -math.inf
+    camera_publish_at = -math.inf
+    camera_render_products = []
+    camera_rgb = {}
     pan_tilt = None
     dock = None
     dock_route = None
@@ -152,6 +169,7 @@ try:
     ros_command = (0., 0.)
     ros_door_passage = False
     ros_turn_heading = None
+    ros_waypoint_pivot = False
     ros_command_at = -1.
     jog_held = False
     jog_velocity = (0., 0.)
@@ -275,9 +293,36 @@ try:
             follow_transform.Set(view_matrix.GetInverse())
 
     def mesh_preview(value):
+        if not value:
+            ensure_gaussian_renderer()
         with Usd.EditContext(stage, stage.GetSessionLayer()):
             UsdGeom.Imageable(scan).GetVisibilityAttr().Set("inherited" if value else "invisible")
             UsdGeom.Imageable(gaussians).GetVisibilityAttr().Set("invisible" if value else "inherited")
+
+    def set_viewport_renderer(mode):
+        if viewport.hydra_engine != "rtx":
+            render_settings.set_string("/renderer/active", "rtx")
+        render_settings.set_string("/rtx/rendermode", mode)
+        viewport.set_hd_engine("rtx", mode)
+
+    def ensure_gaussian_renderer():
+        mode = render_settings.get("/rtx/rendermode")
+        if viewport.hydra_engine != "rtx" or mode not in (
+            GAUSSIAN_RENDERER, "RaytracedLighting", "PathTracing",
+        ):
+            set_viewport_renderer(GAUSSIAN_RENDERER)
+            print(f"S20 Gaussian viewport restored from renderer mode {mode!r}.", flush=True)
+
+    def restore_gaussian_view():
+        # Rebuild the viewport renderer even if the selected mode already supports splats.
+        if viewport.hydra_engine == "rtx" and render_settings.get("/rtx/rendermode") == GAUSSIAN_RENDERER:
+            set_viewport_renderer("RaytracedLighting")
+        set_viewport_renderer(GAUSSIAN_RENDERER)
+        mesh_toggle.model.set_value(False)
+        mesh_preview(False)
+        gaussian_clarity(clarity_toggle.model.as_bool)
+
+    render_settings = carb.settings.get_settings()
 
     def gaussian_clarity(enabled):
         settings = carb.settings.get_settings()
@@ -356,6 +401,19 @@ try:
                     Vt.Vec3fArray.FromNumpy(product_colors(name, triangles))
                 )
             pan_tilt = PanTiltCamera(stage, "/World/Robot/M20/base_link")
+            from m20_line_tracing import CameraLineTracer, draw_tape, lap_checkpoints, project_onto_tape, rounded_tape
+
+            line_tracer = CameraLineTracer(stage)
+            if os.environ.get("S20_SLAM_NAV") == "1":
+                import omni.replicator.core as rep
+
+                rep.orchestrator.set_capture_on_play(False)
+                for direction, path in line_tracer.cameras.items():
+                    product = rep.create.render_product(path, (320, 200), name=f"M20_{direction}")
+                    annotator = rep.AnnotatorRegistry.get_annotator("rgb")
+                    annotator.attach([product])
+                    camera_render_products.append((product, annotator))
+                    camera_rgb[direction] = annotator
             mount = UsdGeom.Xform.Define(stage, "/World/M20ChargingDock")
             dock_translate = mount.AddTranslateOp()
             dock_rotate = mount.AddRotateZOp()
@@ -380,6 +438,7 @@ try:
         else:
             moma = stage.DefinePrim("/World/Robot/MoMa", "Xform")
             moma.GetReferences().AddReference(str(ROOT / "MoMa.usdc"))
+        UsdGeom.Xform.Define(stage, "/World/Robot/DirectionMarkers")
         front_marker = robot_direction_marker("Front", "FRONT", 1., (.04, .9, 1.))
         rear_marker = robot_direction_marker("Rear", "REAR", -1., (1., .45, .05))
         chase = UsdGeom.Camera.Get(stage, "/World/Robot/FollowRobot")
@@ -591,6 +650,9 @@ try:
                 [numbers.get(i) for i in order])
 
     def drive_ros_route(route, headings, doors, labels=None, rviz_goal=False):
+        if line_mode != "autonomous":
+            status.text = "Switch to autonomous mode to drive to waypoints."
+            return False
         global ros_goal, ros_route_id, resume_goal, pending, nav_enabled
         if ros_mode:
             if dynamics is not None and dynamics.balance_stopped:
@@ -693,6 +755,23 @@ try:
         return f"Repeat {repeat_leg // 2 + 1}/{repeat_rounds} · {direction}"
 
     def start_repeat():
+        global line_lap_gates, line_lap_gate, line_laps, line_lap_count
+        if line_mode == "line":
+            if tape_points is None:
+                status.text = "Place a closed tape loop before starting the lap test."
+                return
+            heading = math.radians(yaw.Get()) + (math.pi if line_direction == "rear" else 0.)
+            try:
+                gates = lap_checkpoints(tape_points, tuple(xyz.Get())[:2], heading)
+            except ValueError as error:
+                status.text = str(error)
+                return
+            drive()
+            if line_tracer.state == "acquiring":
+                line_lap_gates = gates
+                line_lap_gate = line_laps = 0
+                line_lap_count = repeat_count.as_int
+            return
         global repeat_route, repeat_rounds, repeat_leg
         route, headings, doors, labels = selected_route()
         if len(route) < 2 or door_pick or ros_reset is not None or ros_map is None:
@@ -707,6 +786,23 @@ try:
     def drive():
         global drive_started, last_marker_update, last_scan, drive_targets, next_target
         global ros_goal, ros_route_id, resume_goal, nav_enabled, pending, paused_drive_targets
+        if line_mode == "line":
+            if line_tracer.state in {"acquiring", "tracking"}:
+                return
+            if tape_points is None:
+                status.text = "Place a tape line before starting line tracing."
+                return
+            if dock.attached or dock.state in {"returning", "docking", "seating", "standing_up", "undocking"}:
+                status.text = "Finish undocking before starting line tracing."
+                return
+            stop(remember=True)
+            try:
+                line_tracer.start(line_direction, time.monotonic())
+            except RuntimeError as error:
+                status.text = str(error)
+                return
+            status.text = "Line tracing: acquiring camera image."
+            return
         if ros_mode:
             if dock is not None and (dock.attached or dock.state == "docking"):
                 status.text = "Finish undocking before starting a mission."
@@ -749,12 +845,15 @@ try:
             print(status.text, flush=True)
 
     def stop(*, remember=False):
-        global dock_route
+        global dock_route, line_lap_gates
+        line_lap_gates = None
         if dock is not None and dock.state in {"returning", "docking", "seating", "standing_up", "undocking"}:
             dock.state = "blocked"
             dock_route = None
         global drive_started, ros_goal, ros_command, jog_held, nav_enabled, jog_heading
         global ros_route_id, repeat_route, resume_goal, ros_turn_heading, paused_drive_targets
+        if line_tracer is not None:
+            line_tracer.stop()
         drive_started = None
         if not remember:
             paused_drive_targets = None
@@ -793,6 +892,8 @@ try:
 
     def jog(linear, angular):
         global jog_held, jog_velocity, jog_heading
+        if line_tracer is not None and line_tracer.state in {"acquiring", "tracking"}:
+            return
         if dynamics is not None and dynamics.balance_stopped:
             status.text = balance_stop_message
             return
@@ -835,9 +936,9 @@ try:
         return point, new_angle
 
     def step_ros():
-        global web_motion, dock_route
+        global web_motion, dock_route, line_publish_at, camera_publish_at, line_lap_gate, line_laps, line_lap_gates
         global lidar_cloud_at
-        global ros_turn_heading, ros_route_id, nav_enabled, repeat_route, repeat_leg, resume_goal
+        global ros_turn_heading, ros_waypoint_pivot, ros_route_id, nav_enabled, repeat_route, repeat_leg, resume_goal
         global ros_command, ros_command_at, ros_goal, ros_map, pending, lidar_hits
         global ros_tick_at, telemetry_at, ros_draw_at, ros_reset, start_xy
         global active_nav_narrow, ros_door_passage
@@ -858,6 +959,7 @@ try:
                 ros_command = (message["linear"], message["angular"])
                 ros_door_passage = bool(message.get("door_passage", False))
                 ros_turn_heading = message.get("turn_heading")
+                ros_waypoint_pivot = bool(message.get("waypoint_pivot", False))
                 ros_command_at = now
             elif kind == "ack" and ros_goal is not None and message["id"] == ros_goal["id"]:
                 ros_goal = None
@@ -895,6 +997,10 @@ try:
             elif kind == "nav_mode":
                 active_nav_narrow = bool(message["narrow"])
             elif kind == "rviz_goal":
+                if line_mode != "autonomous":
+                    if line_tracer.state == "idle":
+                        add_line_waypoint(np.asarray(message["pose"][:2], dtype=float))
+                    continue
                 if dynamics is not None and dynamics.balance_stopped:
                     status.text = balance_stop_message
                     continue
@@ -934,7 +1040,6 @@ try:
             elif kind == "map":
                 if ros_reset is None:
                     ros_map = np.frombuffer(zlib.decompress(base64.b64decode(message["data"])), dtype=np.uint8).reshape(510, 330)
-                    updated_map = True
             elif kind == "reset_result" and ros_reset is not None and message["id"] == ros_reset["id"]:
                 ros_reset = None
                 if message["ok"]:
@@ -977,8 +1082,48 @@ try:
             print(status.text, flush=True)
             update_dock_model()
         dock_driving = previous_dock_state in {"docking", "seating", "standing_up", "undocking"}
+        line_active = line_tracer is not None and line_tracer.state in {"acquiring", "tracking"}
         if dock_driving:
             command = dock_command
+        elif line_active:
+            command = line_tracer.step(now, driving["forward" if line_direction == "front" else "reverse"],
+                                       (x, y, angle), floor_height(y, floor_profile))
+            if line_tracer.state == "lost":
+                status.text = "Line tracing stopped: tape is no longer visible."
+            elif line_tracer.state == "tracking":
+                if line_tracer.source not in (None, line_direction, "both"):
+                    status.text = f"Line tracing: slow recovery using the {line_tracer.source} camera."
+                else:
+                    status.text = (f"Line tracing lap {line_laps + 1}/{line_lap_count}."
+                                   if line_lap_gates is not None else "Line tracing: tracking tape.")
+            if line_lap_gates is not None and math.dist((x, y), line_lap_gates[line_lap_gate]) <= .36:
+                line_lap_gate = (line_lap_gate + 1) % len(line_lap_gates)
+                if line_lap_gate == 0:
+                    line_laps += 1
+                    print(f"Line lap {line_laps}/{line_lap_count} completed.", flush=True)
+                    sim_trace.emit("line_lap_completed", lap=line_laps, total=line_lap_count, pose=(x, y, angle))
+                    if line_laps >= line_lap_count:
+                        line_tracer.stop()
+                        line_lap_gates = None
+                        command = (0., 0.)
+                        status.text = f"Line tracing: completed {line_laps} laps."
+            elif line_lap_gates is None and line_waypoints and math.dist((x, y), line_waypoints[0]) <= .14:
+                line_waypoints.pop(0)
+                updated_map = True
+                if not line_waypoints:
+                    line_tracer.stop()
+                    command = (0., 0.)
+                    status.text = "Line tracing: reached the final tape waypoint."
+            hits = np.asarray(lidar_hits) - [x, y]
+            if command[0] and hits.size:
+                along = hits[:, 0] * math.cos(angle) + hits[:, 1] * math.sin(angle)
+                across = -hits[:, 0] * math.sin(angle) + hits[:, 1] * math.cos(angle)
+                length, width = robot_profile.half_extents()
+                directed = along if line_direction == "front" else -along
+                in_travel_strip = (abs(across) <= width) & (directed >= length - SIZE)
+                if np.any(in_travel_strip & (directed <= length + drive_settings.OBSTACLE_STOP_M)):
+                    command = (0., 0.)
+                    status.text = "Line tracing safety stop: obstacle in the direction of travel."
         elif nav_enabled and now - ros_command_at < .35:
             command = ros_command
         else:
@@ -1011,7 +1156,7 @@ try:
             previous = dynamics.data.qpos.copy()
             compact = compact_stance is not None and compact_stance.as_bool
             adaptive = (adaptive_gait is not None and adaptive_gait.as_bool and not use_narrow
-                        and not compact and not dock_driving and not dock.attached)
+                        and not compact and not dock_driving and not dock.attached and not line_active)
             leg_turn = (not use_narrow and not dock_driving and not dock.attached
                         and not (nav_enabled and ros_door_passage))
             was_balance_stopped = dynamics.balance_stopped
@@ -1019,7 +1164,8 @@ try:
                              mode="adaptive" if adaptive else "rolling",
                              narrow=nav_enabled and ros_door_passage,
                              compact=compact and not dock_driving and not dock.attached, seated=dock.seated,
-                             turn_assist=leg_turn, balance_control=not dock_driving and not dock.attached)
+                             turn_assist=leg_turn, precision_pivot=nav_enabled and ros_waypoint_pivot,
+                             balance_control=not dock_driving and not dock.attached)
             if dynamics.balance_stopped and not was_balance_stopped:
                 sim_trace.emit("motion_stopped", route_id=ros_route_id, reason="m20_balance_limit",
                                pose=previous[:7])
@@ -1051,10 +1197,11 @@ try:
                 status.text = "Jog stopped: obstacle or unsupported floor."
             linear = angular = 0.
         web_motion = (linear, angular)
-        if nav_enabled or jog_held or dock_driving:
+        if nav_enabled or jog_held or dock_driving or line_active:
             sim_trace.emit("motion_applied", route_id=ros_route_id, every=.5, pose=(x, y, angle),
                            requested=command, actual=web_motion, motion_gate=motion_gate,
-                           narrow=use_narrow, door_passage=ros_door_passage)
+                           narrow=use_narrow, door_passage=ros_door_passage,
+                           line_camera=line_tracer.source if line_active else None)
         if now - telemetry_at >= .1:
             telemetry_at = now
             ranges, lidar_hits = scan_lidar_ranges(traffic.scan_grid(occupied), (x, y, angle))
@@ -1080,6 +1227,31 @@ try:
                 mapping_ranges, _ = scan_lidar_ranges(occupied, (x, y, angle))
                 telemetry["mapping_ranges"] = mapping_ranges.tolist()
             send_ros(telemetry)
+            if camera_rgb and now - camera_publish_at >= .20:
+                camera_publish_at = now
+                rep.orchestrator.step(rt_subframes=1, delta_time=0., wait_for_render=False)
+                stamp = time.time_ns()
+                for direction, annotator in camera_rgb.items():
+                    rgba = np.asarray(annotator.get_data())
+                    if rgba.shape != (200, 320, 4):
+                        continue
+                    image = rgba[:, :, :3]
+                    encoded = base64.b64encode(zlib.compress(image.tobytes(), level=1))
+                    if len(encoded) > 65000:
+                        # Keep the RGB payload within one UDP datagram.
+                        image = image[::2, ::2]
+                        encoded = base64.b64encode(zlib.compress(image.tobytes(), level=1))
+                    height, width = image.shape[:2]
+                    send_ros({"type": "line_camera_image", "direction": direction, "stamp_ns": stamp,
+                              "width": width, "height": height, "rgb": encoded.decode("ascii")})
+                    if web_panel is not None:
+                        output = io.BytesIO()
+                        Image.fromarray(rgba[:, :, :3]).save(output, format="PNG", compress_level=1)
+                        web_panel.camera_frames[direction] = (str(stamp), output.getvalue())
+            if line_tracer is not None and now - line_publish_at >= 1.:
+                line_publish_at = now
+                line = [] if tape_points is None else np.vstack((tape_points[:-1:6], tape_points[-1]))
+                send_ros({"type": "line_tape", "points": np.round(line, 3).tolist()})
             if ros_goal is not None:
                 send_ros(ros_goal)
             if lidar_3d is not None and now - lidar_cloud_at >= .20:
@@ -1180,13 +1352,13 @@ try:
             for name in ("PlannedRoute", "Goal"):
                 UsdGeom.Imageable(stage.GetPrimAtPath("/World/" + name)).GetVisibilityAttr().Set(visibility)
         overlay = map_base.copy()
-        connected = components == components[nearest(cells, start_xy)]
-        mask = Image.fromarray(connected.T[::-1]).resize(overlay.size, Image.Resampling.NEAREST)
         if ros_mode:
             if ros_map is not None:
                 for value, color in ((1, "#5098a0"), (2, "#dee6ed")):
                     overlay.paste(color, (0, 0, overlay.width, overlay.height), Image.fromarray(ros_map == value))
         else:
+            connected = components == components[nearest(cells, start_xy)]
+            mask = Image.fromarray(connected.T[::-1]).resize(overlay.size, Image.Resampling.NEAREST)
             overlay.paste("#5098a0", (0, 0, overlay.width, overlay.height), mask)
         if map_zoom > 1:
             x0, y0 = map_origin * np.asarray(overlay.size)
@@ -1204,6 +1376,15 @@ try:
 
         if pending is not None:
             draw.line([pixel(p) for p in pending], fill="#3dfaff", width=3)
+        for course_id, course in tape_courses.items():
+            if course["path"] is not None:
+                active = course_id == active_tape
+                draw.line([pixel(p) for p in course["path"]], fill="#e6ebef" if active else "#73808c",
+                          width=3 if active else 2)
+        for i, point in enumerate(line_waypoints, 1):
+            px, py = pixel(point)
+            draw.ellipse((px-5, py-5, px+5, py+5), fill="#ffbe45", outline="white")
+            draw.text((px+7, py-6), str(i), fill="white")
         if dock is not None:
             px, py = pixel(dock.center)
             draw.line((pixel(dock.staging), (px, py)), fill="#4adcb3", width=2)
@@ -1269,7 +1450,7 @@ try:
             px, py = pixel(removed_corner)
             draw.ellipse((px-3, py-3, px+3, py+3), fill="#ffd466")
         draw.ellipse((x - 4, y - 4, x + 4, y + 4), fill="#ff67e2", outline="white")
-        map_provider.set_bytes_data(list(overlay.tobytes()), [overlay.width, overlay.height])
+        map_provider.set_data_array(np.asarray(overlay), [overlay.width, overlay.height])
         if web_panel is not None and time.monotonic() - web_panel.last_map_request < 2.:
             output = io.BytesIO()
             overlay.save(output, format="PNG")
@@ -1841,6 +2022,11 @@ try:
     def clear_waypoints():
         global pending, pick_start, door_pick
         stop()
+        if line_mode == "line":
+            line_waypoints.clear()
+            status.text = "Line waypoints cleared."
+            draw_map()
+            return
         waypoints.clear()
         waypoint_headings.clear()
         waypoint_landmarks.clear()
@@ -1852,8 +2038,92 @@ try:
         status.text = "Click the map to add waypoints."
         draw_map()
 
+    waypoint_component_cache = (None, None)
+
+    def add_line_waypoint(point):
+        snapped = None if tape_points is None else project_onto_tape(point, tape_points)
+        if snapped is None or math.dist(point, snapped) > .35:
+            status.text = "Select a waypoint on the tape."
+            return False
+        line_waypoints.append(snapped)
+        status.text = f"Line waypoint {len(line_waypoints)} added."
+        draw_map()
+        return True
+
+    def set_line_tape(controls):
+        global tape_points, line_publish_at
+        path = rounded_tape(controls, oriented)
+        tape_controls[:] = controls
+        tape_points = path
+        tape_courses[active_tape]["path"] = path
+        for i, waypoint in enumerate(line_waypoints):
+            line_waypoints[i] = project_onto_tape(waypoint, path)
+        draw_tape(stage, path, lambda y: floor_height(y, floor_profile), line_tracer.tape_root)
+        line_publish_at = -math.inf
+        draw_map()
+
+    def select_tape_course(course_id):
+        global active_tape, tape_controls, tape_points, line_waypoints, line_publish_at
+        stop(remember=True)
+        active_tape = course_id
+        course = tape_courses.get(course_id)
+        tape_controls = course["controls"] if course else []
+        tape_points = course["path"] if course else None
+        line_waypoints = course["waypoints"] if course else []
+        if course:
+            line_tracer.tape_root = f"/World/LineTracingTape/Tape_{course_id}"
+        line_publish_at = -math.inf
+        draw_map()
+
+    def new_tape_course():
+        global next_tape_id
+        course_id = next_tape_id
+        next_tape_id += 1
+        tape_courses[course_id] = {"controls": [], "path": None, "waypoints": []}
+        select_tape_course(course_id)
+
+    def web_waypoint_issue(pos):
+        global waypoint_component_cache
+        cell = tuple(np.floor((pos - ORIGIN) / SIZE).astype(int))
+        if not all(0 <= index < length for index, length in zip(cell, grid.shape)):
+            return "outside"
+        if occupied[cell]:
+            return "obstacle"
+        if not surveyed_floor[cell]:
+            return "no_floor"
+        if ros_map is not None:
+            row = round((29.6 - pos[1]) * (ros_map.shape[0] - 1) / 69.6)
+            column = round((pos[0] + 23.) * (ros_map.shape[1] - 1) / 45.)
+            if 0 <= row < ros_map.shape[0] and 0 <= column < ros_map.shape[1] and ros_map[row, column] == 2:
+                return "obstacle"
+        footprints = narrow_oriented if narrow_mode else oriented
+        if not footprints[:, *cell].any():
+            return "too_narrow"
+        if any(np.linalg.norm(pos - actor.position) <= actor.radius + robot_profile.half_extents(narrow_mode)[1]
+               for actor in traffic.actors):
+            return "obstacle"
+        if waypoint_component_cache[0] is not narrow_oriented:
+            from scipy.ndimage import label
+
+            # A route can cross a surveyed doorway using the narrow footprint.
+            waypoint_component_cache = (narrow_oriented, label(np.any(narrow_oriented, axis=0))[0])
+        labels = waypoint_component_cache[1]
+        previous = next((point for index, point in reversed(list(enumerate(waypoints)))
+                         if index not in excluded_waypoints), tuple(xyz.Get())[:2])
+        source = tuple(np.floor((np.asarray(previous) - ORIGIN) / SIZE).astype(int))
+        if all(0 <= index < length for index, length in zip(source, grid.shape)):
+            source_component = labels[source]
+            if source_component and labels[cell] != source_component:
+                return "disconnected"
+        return None
+
     def undo_waypoint():
         global pending, door_pick
+        if line_mode == "line":
+            if line_waypoints:
+                line_waypoints.pop()
+                draw_map()
+            return
         if waypoints:
             stop()
             last = len(waypoints) - 1
@@ -1892,10 +2162,10 @@ try:
             settings_status.text = f"Could not save: {exc}"
             status.text = settings_status.text
             return
-        stop()
         populate_settings(driving)
-        settings_status.text = "Saved. Press Drive to resume with these limits."
-        status.text = settings_status.text
+        settings_status.text = "Saved and applied."
+        if not nav_enabled:
+            status.text = settings_status.text
 
     def apply_settings():
         save_drive_settings({key: model.as_float for key, model in setting_models.items()})
@@ -2056,6 +2326,7 @@ try:
                         ui.Label("Follow orbit", width=92)
                         orbit = ui.FloatSlider(min=-80, max=80, model=ui.SimpleFloatModel(25))
                         orbit.model.add_value_changed_fn(update_follow)
+                        ui.Button("Restore Gaussian", clicked_fn=restore_gaussian_view, width=120)
             with ui.HStack(height=28):
                 ui.Button("Plan route", clicked_fn=plan_selected)
                 ui.Button("Drive", clicked_fn=drive)
@@ -2084,6 +2355,7 @@ try:
                     with ui.HStack(height=22):
                         ui.Label("Compact stance (wheel drive)", width=330)
                         compact_stance = ui.CheckBox().model
+                        compact_stance.set_value(True)
                     with ui.HStack(height=24):
                         ui.Label("Pan", width=34)
                         pan_model = ui.FloatDrag(min=-160., max=160., step=1.).model
@@ -2156,6 +2428,7 @@ try:
         update_dock_model()
     draw_map()
     status.text = "ROS 2 SLAM / Nav2 mode. Use Jog to map." if ros_mode else "Add waypoints or press Drive for the demo."
+    mesh_preview(False)
     interior()
     print(f"S20 Gaussian stage and route controls ready ({model_name})", flush=True)
     print(f"Gaussian antialiasing mode: {carb.settings.get_settings().get('/rtx/post/aa/op')}", flush=True)
@@ -2181,15 +2454,90 @@ try:
             web_capture_pending = False
             web_updated_at = 0.
             web_events = []
+            web_waypoint_notice = None
             print(f"Web operator ready: http://127.0.0.1:{PORT}/", flush=True)
 
     def web_revision():
         return str(hash((tuple(map(tuple, waypoints)), tuple(door_segments.items()))))
 
     def web_command(command):
+        global web_waypoint_notice
+        global line_mode, line_direction
         global map_origin, web_jog, web_jog_deadline
         global dock_pick, dock_anchor
         action = command["action"]
+        if action in {"drive_mode", "line_camera", "pick_tape", "clear_tape", "tape_point", "demo_tape",
+                      "new_tape", "select_tape"}:
+            if line_tracer is None:
+                return
+            if action == "drive_mode":
+                mode = command.get("mode")
+                if mode in ("autonomous", "line") and mode != line_mode:
+                    stop(remember=True)
+                    line_mode = mode
+                    status.text = "Line tracing selected." if mode == "line" else "Autonomous navigation selected."
+            elif action == "line_camera":
+                direction = command.get("direction")
+                if direction in ("front", "rear") and direction != line_direction:
+                    stop(remember=True)
+                    line_direction = direction
+                    status.text = f"Line tracing camera: {direction}."
+            elif action == "pick_tape":
+                stop(remember=True)
+                if active_tape is None:
+                    new_tape_course()
+                status.text = "Click points on the map to extend the tape."
+            elif action == "new_tape":
+                new_tape_course()
+                status.text = "New tape course. Select the first point on the map."
+            elif action == "select_tape":
+                course_id = command.get("id")
+                if type(course_id) is int and course_id in tape_courses and course_id != active_tape:
+                    select_tape_course(course_id)
+                    status.text = f"Tape {course_id} selected."
+            elif action == "clear_tape":
+                if active_tape is not None:
+                    stage.RemovePrim(line_tracer.tape_root)
+                    del tape_courses[active_tape]
+                    select_tape_course(next(reversed(tape_courses), None))
+                    status.text = "Selected tape removed."
+            elif action == "demo_tape":
+                corners = [[-3., 12.], [-3., 14.5], [-6.5, 14.5], [-6.5, 12.], [-3., 12.]]
+                try:
+                    rounded_tape(corners, oriented)
+                except ValueError as error:
+                    status.text = str(error)
+                    return
+                new_tape_course()
+                set_line_tape(corners)
+                status.text = "Demo tape placed. Start near (-4.75, 12.00), facing east."
+                draw_map()
+            elif not nav_enabled and line_tracer.state not in {"acquiring", "tracking"}:
+                coords = [command.get(key) for key in ("x", "y")]
+                if not all(type(value) in (float, int) and 0. <= value <= 1. for value in coords):
+                    return
+                point = map_world(np.asarray(coords))
+                if active_tape is None:
+                    new_tape_course()
+                if tape_points is not None and np.linalg.norm(tape_points[0] - tape_points[-1]) < 1e-6:
+                    status.text = "This tape forms a closed loop. Add a new tape course to draw another line."
+                    return
+                if not tape_controls:
+                    if web_waypoint_issue(point):
+                        status.text = "Place the first tape point on a clear floor."
+                        return
+                    tape_controls.append(point)
+                    status.text = "Select the next tape point."
+                else:
+                    try:
+                        set_line_tape([*tape_controls, point])
+                    except ValueError as error:
+                        status.text = str(error)
+                        return
+                    status.text = ("Tape loop closed. Set lap count and start Repeat."
+                                   if np.linalg.norm(tape_points[0] - tape_points[-1]) < 1e-6
+                                   else "Tape updated. Click another point to extend it.")
+            return
         if action in {"drive", "pause", "plan", "start_pose", "dock_pose", "repeat", "toggle"}:
             sim_trace.emit("web_command_received", route_id=ros_route_id, data=command)
         if action in {"start_pose", "dock_pose"}:
@@ -2263,9 +2611,12 @@ try:
             "agv": lambda: pick_moving_actor("AGV"), "demo_traffic": add_demo_traffic,
             "pause_traffic": toggle_traffic, "clear_traffic": clear_traffic,
         }
-        if nav_enabled and action in {"waypoint", "start", "undo", "select", "clear", "known_door",
-                                      "pick_door", "heading", "settings", "repeat"}:
+        running_line = line_tracer is not None and line_tracer.state in {"acquiring", "tracking"}
+        if (nav_enabled or running_line) and action in {"waypoint", "start", "undo", "select", "clear", "known_door",
+                                      "pick_door", "heading", "repeat"}:
             status.text = "Pause driving before editing waypoints or start."
+            if action == "waypoint":
+                web_waypoint_notice = {"id": command.get("request_id"), "reason": "busy"}
             return
         if action in actions:
             actions[action]()
@@ -2327,6 +2678,16 @@ try:
             elif action == "start":
                 request_start(map_world(relative))
             else:
+                if line_mode == "line":
+                    if not add_line_waypoint(map_world(relative)):
+                        web_waypoint_notice = {"id": command.get("request_id"), "reason": "off_tape"}
+                    return
+                if not (door_pick or pick_start or dock_pick or moving_kind or removing_obstacle or picking_obstacle):
+                    outside = any(value < 0. or value > 1. for value in coordinates)
+                    reason = "outside" if outside else web_waypoint_issue(map_world(relative))
+                    if reason:
+                        web_waypoint_notice = {"id": command.get("request_id"), "reason": reason}
+                        return
                 accept_pick(map_world(relative))
 
     def encode_web_frame(pixels, width, height):
@@ -2393,13 +2754,26 @@ try:
                 name = waypoint_landmarks.get(index, ("웨이포인트",))[0] if index in numbers else "문 통과"
                 rows.append({"index": index, "number": numbers.get(index), "name": name, "x": x, "y": y,
                              "selected": index not in excluded_waypoints, "heading": waypoint_headings.get(index)})
+        if line_mode == "line":
+            rows = [{"index": i, "number": i + 1, "name": "라인 웨이포인트", "x": x, "y": y,
+                     "selected": True, "heading": None}
+                    for i, (x, y) in enumerate(line_waypoints)]
         view_path = str(viewport.camera_path)
         view_prim = stage.GetPrimAtPath(view_path)
         view_eye = (list(UsdGeom.XformCache().GetLocalToWorldTransform(view_prim).ExtractTranslation())
                     if view_prim else None)
-        web_panel.state = json.dumps({"robot": model_name, "active": nav_enabled, "ready": ros_map is not None,
+        line_active = line_tracer is not None and line_tracer.state in {"acquiring", "tracking"}
+        web_panel.state = json.dumps({"robot": model_name, "active": nav_enabled or line_active, "ready": ros_map is not None,
+                                      "line_tracing": None if line_tracer is None else {
+                                          "mode": line_mode, "camera": line_direction,
+                                          "source": line_tracer.source,
+                                          "state": line_tracer.state, "tape": tape_points is not None,
+                                          "active_tape": active_tape,
+                                          "courses": [{"id": i, "ready": course["path"] is not None}
+                                                      for i, course in tape_courses.items()]},
                                       "status": status.text, "rows": rows, "revision": web_revision(),
                                       "events": web_events, "jogging": jog_held,
+                                      "waypoint_notice": web_waypoint_notice,
                                       "pose": [*tuple(xyz.Get())[:2], yaw.Get()],
                                       "motion": web_motion, "lidar_hits": len(lidar_cloud) if lidar_3d else len(lidar_hits),
                                       "dock": None if dock is None else {
@@ -3043,6 +3417,8 @@ try:
         draw_map()
     payload_updated_at = time.monotonic()
     while app.is_running():
+        if not mesh_toggle.model.as_bool:
+            ensure_gaussian_renderer()
         if ros_mode:
             step_ros()
         else:
@@ -3060,6 +3436,11 @@ except Exception:
     sys.stdout.flush()
     raise
 finally:
+    if line_tracer is not None:
+        line_tracer.stop()
+    for product, annotator in camera_render_products:
+        annotator.detach([product])
+        product.destroy()
     if web_panel is not None:
         web_panel.close()
     app.close()

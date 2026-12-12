@@ -77,8 +77,25 @@ main>section.custom-height,.station>section.custom-height{overflow:auto}
 #angles{font-size:12px;color:var(--muted)}
 @media(max-width:1120px){main{grid-template-columns:230px minmax(0,1fr)}.station{grid-template-columns:minmax(0,.85fr) minmax(0,1.35fr)}.top-panels{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr)}.top-panels>section{min-width:0!important}.resize-width{display:none}}
 @media(max-width:850px){main,.station,.top-panels{grid-template-columns:minmax(0,1fr)}.left-panels,.top-panels,.station{grid-column:1;grid-row:auto}.control-body{grid-template-columns:1fr 1fr}.mission{grid-column:1/-1}}
+dialog{max-width:min(420px,calc(100vw - 48px));border:1px solid #7d8996;border-radius:10px;padding:20px;color:#152435;background:#fff}
+dialog::backdrop{background:#10182088}
+dialog h2{font-size:17px;margin:0 0 10px}
+dialog p{line-height:1.5}
+dialog form{text-align:right}
+#cameraPanel{grid-column:1/-1}
+.camera-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;padding:12px}
+.camera-card{min-width:0;border:1px solid var(--line);border-radius:9px;overflow:hidden}
+.camera-card .bar a{color:var(--teal);font-weight:650}
+.camera-preview{display:grid;place-items:center;min-height:120px;background:#142127;color:#e7eff0}
+.camera-preview img{display:block;width:100%;max-height:220px;object-fit:contain}
+@media(max-width:560px){.camera-grid{grid-template-columns:1fr}}
 </style></head>
 <body>
+<dialog id="waypointWarning" aria-labelledby="waypointWarningTitle" aria-describedby="waypointWarningText">
+  <h2 id="waypointWarningTitle">웨이포인트를 추가할 수 없습니다</h2>
+  <p id="waypointWarningText"></p>
+  <form method="dialog"><button autofocus>확인</button></form>
+</dialog>
 <header><div class="brand"><span class="logo">S20</span><h1>로봇 관제 센터</h1></div><div><span class="mode" id="modeStatus">연결 확인 중</span> <button id="resetLayout">창 크기 초기화</button></div></header>
 <main>
   <div class="left-panels">
@@ -104,6 +121,7 @@ main>section.custom-height,.station>section.custom-height{overflow:auto}
   <section class="map-panel" id="mapPanel">
     <div class="bar"><h2>2D 지도</h2><select id="mode" aria-label="지도 클릭 동작">
       <option value="waypoint">목표 추가</option><option value="camera">3D 시점 이동</option>
+      <option value="tape_point" id="tapeMapMode" hidden>테이프 위치 지정</option>
     </select></div>
     <div class="controls"><button id="setPose">2D Pose 지정</button><button data-action="fit">맞춤</button><button data-action="extinguishers">소화기</button><button data-action="door">열린 문</button></div>
     <p id="poseHint" role="status" hidden></p>
@@ -148,6 +166,15 @@ main>section.custom-height,.station>section.custom-height{overflow:auto}
         <button class="drive" data-action="drive">선택 경로 주행 / 재개</button><button class="pause" data-action="pause">일시정지</button>
       </div></div>
       <div class="control-body">
+        <div id="lineControls" hidden>
+          <h3>주행 모드</h3>
+          <label>모드 <select id="driveMode"><option value="autonomous">자율 주행</option><option value="line">라인 트레이싱</option></select></label>
+          <label>카메라 <select id="lineCamera"><option value="front">전면 · 전진</option><option value="rear">후면 · 후진</option></select></label>
+          <label>운영 코스 <select id="tapeCourse"></select></label>
+          <div class="tool-row"><button id="drawTape">선택한 테이프 이어 그리기</button><button id="newTape">새 테이프</button>
+            <button data-action="demo_tape">10m 테스트 코스</button><button id="clearTape">선택한 테이프 삭제</button></div>
+          <small id="lineStatus"></small>
+        </div>
         <div>
           <h3>수동 이동 · 누르고 유지</h3>
           <div class="pad"><button data-jog="forward">↑ 전진</button><button data-jog="reverse">↓ 후진</button>
@@ -169,6 +196,19 @@ main>section.custom-height,.station>section.custom-height{overflow:auto}
       </div>
     </section>
   </div>
+  <section id="cameraPanel" hidden aria-label="M20 전후 카메라">
+    <div class="bar"><h2>M20 전후 카메라</h2><span class="badge">시뮬레이션</span></div>
+    <div class="camera-grid">
+      <div class="camera-card">
+        <div class="bar"><h3>전면 카메라</h3><a href="/camera/front/view" data-camera-popup="front" target="_blank" rel="noopener">팝업 열기</a></div>
+        <div class="camera-preview"><img id="camera-front" hidden alt="M20 전면 카메라 영상"><span id="camera-front-status">영상 연결 대기 중</span></div>
+      </div>
+      <div class="camera-card">
+        <div class="bar"><h3>후면 카메라</h3><a href="/camera/rear/view" data-camera-popup="rear" target="_blank" rel="noopener">팝업 열기</a></div>
+        <div class="camera-preview"><img id="camera-rear" hidden alt="M20 후면 카메라 영상"><span id="camera-rear-status">영상 연결 대기 중</span></div>
+      </div>
+    </div>
+  </section>
   <section class="navigation-tools">
     <details id="navigationTools">
       <summary>내비게이션 도구와 주행 설정</summary>
@@ -186,7 +226,7 @@ main>section.custom-height,.station>section.custom-height{overflow:auto}
         <div><h3>경로와 반복 주행</h3>
           <div class="tool-row"><button data-action="plan">경로 준비</button><button data-action="clear">목표 모두 삭제</button>
             <button data-action="known_door">기존 문 통과 추가</button><button data-action="pick_door">문 입구·출구 지정</button></div>
-          <label>왕복 횟수 <input type="number" id="repeatRounds" value="2" min="1" max="20"></label>
+          <label>반복 횟수 <input type="number" id="repeatRounds" value="2" min="1" max="20"></label>
           <button id="repeatRoute">반복 주행</button>
           <div class="tool-row"><select id="headingWaypoint" aria-label="방향을 설정할 웨이포인트"></select>
             <input type="number" id="headingAngle" min="-180" max="180" step="1" aria-label="헤딩 각도">
@@ -342,6 +382,16 @@ byId("resetLayout").onclick = () => {
   localStorage.removeItem(layoutKey);
   location.reload();
 };
+let waypointRequestId;
+const waypointWarnings = {
+  off_tape: "라인 트레이싱에서는 웨이포인트를 테이프 위에만 추가할 수 있습니다. 테이프 가까이를 선택하세요.",
+  outside: "지도 범위 밖입니다. 지도 안의 주행 가능한 위치를 선택하세요.",
+  obstacle: "벽이나 장애물이 막고 있습니다. 장애물에서 떨어진 위치를 선택하세요.",
+  no_floor: "주행 가능한 바닥이 확인되지 않은 위치입니다.",
+  too_narrow: "로봇이 들어가기에는 공간이 좁습니다. 통로 중앙이나 더 넓은 위치를 선택하세요.",
+  disconnected: "이전 위치에서 이곳으로 이어지는 통로가 없습니다. 연결된 구역을 선택하세요.",
+  busy: "주행 중입니다. 일시정지한 뒤 웨이포인트를 추가하세요."
+};
 async function command(action, details = {}) {
   if (offlineMode && action !== "oem") {
     if (action === "view_camera") preview.move(details.mode, details.x, details.y);
@@ -349,6 +399,10 @@ async function command(action, details = {}) {
     return;
   }
   try {
+    if (action === "waypoint") {
+      waypointRequestId = crypto.randomUUID();
+      details = {...details, request_id:waypointRequestId};
+    }
     const response = await fetch("/command", {method:"POST", headers:{
       "Content-Type":"application/json", "X-Operator-Token":"__OPERATOR_TOKEN__"
     }, body:JSON.stringify({action, ...details})});
@@ -361,6 +415,20 @@ document.querySelectorAll("[data-action]").forEach(button => {
     command(button.dataset.action);
   };
 });
+byId("driveMode").onchange = () => command("drive_mode", {mode:byId("driveMode").value});
+byId("lineCamera").onchange = () => command("line_camera", {direction:byId("lineCamera").value});
+byId("drawTape").onclick = () => {
+  byId("mode").value = "tape_point";
+  setPoseMode(null);
+  command("pick_tape");
+};
+byId("newTape").onclick = () => {
+  byId("mode").value = "tape_point";
+  setPoseMode(null);
+  command("new_tape");
+};
+byId("tapeCourse").onchange = () => command("select_tape", {id:Number(byId("tapeCourse").value)});
+byId("clearTape").onclick = () => command("clear_tape");
 document.querySelectorAll("[data-toggle]").forEach(input => {
   input.onchange = () => command("toggle", {name:input.dataset.toggle,enabled:input.checked});
 });
@@ -539,6 +607,13 @@ map.onpointercancel = map.onlostpointercapture = () => {
 };
 function render(state) {
   currentState = state;
+  const notice = state.waypoint_notice;
+  if (waypointRequestId && notice?.id === waypointRequestId && waypointWarnings[notice.reason]) {
+    waypointRequestId = undefined;
+    byId("waypointWarningText").textContent = waypointWarnings[notice.reason];
+    const dialog = byId("waypointWarning");
+    if (!dialog.open) dialog.showModal();
+  }
   const offline = !!state.offline;
   if (offlineMode !== offline) {
     offlineMode = offline;
@@ -552,7 +627,35 @@ function render(state) {
   byId("connection").textContent = offline ? "주행 미연결" : state.ready ? "지도 연결" : "지도 대기";
   byId("robot").textContent = state.robot || "";
   byId("status").textContent = offline ? "가우시안 스캔에서 추출한 3D 점군 · 지도 탐색 가능" : state.status || "";
-  byId("operation").textContent = offline ? "오프라인" : state.active ? "자율 주행" : state.jogging ? "수동 조작" : "대기";
+  const line = state.line_tracing;
+  byId("lineControls").hidden = !line;
+  byId("cameraPanel").hidden = !line;
+  byId("tapeMapMode").hidden = !line;
+  if (line) {
+    const courseSelect = byId("tapeCourse");
+    const courses = line.courses || [];
+    const courseSignature = JSON.stringify(courses);
+    if (courseSelect.dataset.courses !== courseSignature) {
+      courseSelect.dataset.courses = courseSignature;
+      courseSelect.replaceChildren(...courses.map(course => new Option(
+        `테이프 ${course.id}${course.ready ? "" : " · 작성 중"}`, course.id)));
+    }
+    if (line.active_tape != null) courseSelect.value = String(line.active_tape);
+    courseSelect.disabled = !courses.length;
+    if (document.activeElement !== byId("driveMode")) byId("driveMode").value = line.mode;
+    if (document.activeElement !== byId("lineCamera")) byId("lineCamera").value = line.camera;
+    byId("lineStatus").textContent = ({
+      acquiring:"카메라에서 테이프를 찾는 중", tracking:"테이프 추종 중", lost:"테이프를 잃어 정지"
+    })[line.state] || (line.tape ? "테이프 배치됨 · 점을 추가해 계속 연결할 수 있습니다."
+      : "지도에서 테이프를 이어 놓을 점을 순서대로 지정하세요.");
+    if (line.state === "tracking" && line.source) {
+      const cameraName = line.source === "front" ? "전면" : "후면";
+      byId("lineStatus").textContent = line.source === "both" ? "전후 카메라로 테이프 추종 중"
+        : line.source === line.camera ? cameraName + " 카메라로 추종 중"
+        : cameraName + " 카메라로 저속 보정 중";
+    }
+  }
+  byId("operation").textContent = offline ? "오프라인" : state.active ? (line?.mode === "line" ? "라인 트레이싱" : "자율 주행") : state.jogging ? "수동 조작" : "대기";
   byId("selectedCount").textContent = (state.rows || []).filter(row => row.selected && row.number).length;
   if (state.pose && state.motion) {
     byId("linear").textContent = state.motion[0].toFixed(2) + " m/s";
@@ -600,6 +703,11 @@ function render(state) {
         label.textContent = field[0];
         input.type = "number"; input.name = key; input.min = field[2]; input.max = field[3];
         input.step = "any"; input.value = state.tools.settings[key];
+        input.onchange = () => {
+          if (input.value !== "" && input.reportValidity()) {
+            command("settings", {values:{[key]:input.valueAsNumber}});
+          }
+        };
         label.append(input);
         return label;
       }));
@@ -625,11 +733,11 @@ function render(state) {
     if (document.activeElement !== tiltControl) tiltControl.value = state.camera.tiltTarget;
     byId("angles").textContent = state.camera.pan + "° / " + state.camera.tilt + "°";
   }
-  const next = JSON.stringify([state.active,state.rows]);
+  const next = JSON.stringify([state.active,line?.mode,state.rows]);
   if (next === signature) return;
   signature = next;
   const selector = byId("headingWaypoint"), selected = selector.value;
-  const regular = (state.rows || []).filter(row => row.number);
+  const regular = line?.mode === "line" ? [] : (state.rows || []).filter(row => row.number);
   selector.replaceChildren(...regular.map(row => new Option("웨이포인트 " + row.number, row.index)));
   if (regular.some(row => row.index.toString() === selected)) selector.value = selected;
   selector.onchange();
@@ -639,7 +747,7 @@ function render(state) {
     const label = document.createElement("label"), check = document.createElement("input");
     check.type = "checkbox";
     check.checked = row.selected;
-    check.disabled = state.active;
+    check.disabled = state.active || line?.mode === "line";
     check.onchange = () => command("select", {index:row.index,selected:check.checked,revision:state.revision});
     const title = document.createElement("span"), location = document.createElement("small");
     title.textContent = row.number ? row.number + ". " + row.name : row.name;
@@ -680,6 +788,41 @@ async function pollVideo() {
   }
   setTimeout(pollVideo, Math.max(0, (offlineMode === false && !document.hidden ? 65 : 300)
     - (performance.now() - started)));
+}
+document.querySelectorAll("[data-camera-popup]").forEach(link => {
+  link.addEventListener("click", event => {
+    if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    window.open(link.href, "m20-camera-" + link.dataset.cameraPopup, "popup,width=640,height=460,noopener");
+  });
+});
+const cameraTags = {};
+async function pollCameras() {
+  if (!byId("cameraPanel").hidden && !document.hidden) {
+    await Promise.all(["front", "rear"].map(async direction => {
+      const image = byId("camera-" + direction);
+      const status = byId("camera-" + direction + "-status");
+      try {
+        const tag = cameraTags[direction];
+        const response = await fetch("/camera/" + direction, {
+          headers:tag ? {"If-None-Match":tag} : {}, signal:AbortSignal.timeout(1800)
+        });
+        if (response.status === 304) return;
+        if (!response.ok) throw new Error();
+        const previous = image.src;
+        image.src = URL.createObjectURL(await response.blob());
+        if (previous.startsWith("blob:")) URL.revokeObjectURL(previous);
+        cameraTags[direction] = response.headers.get("ETag");
+        image.hidden = false;
+        status.hidden = true;
+      } catch {
+        delete cameraTags[direction];
+        image.hidden = true;
+        status.hidden = false;
+      }
+    }));
+  }
+  setTimeout(pollCameras, document.hidden ? 750 : 200);
 }
 async function poll() {
   try {
@@ -740,5 +883,6 @@ async function pollOem() {
 }
 poll();
 pollVideo();
+pollCameras();
 pollOem();
 </script></body></html>

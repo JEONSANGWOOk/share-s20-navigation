@@ -106,8 +106,20 @@ def materialize(hardware=None):
         if m20_simulation:
             controller["controller_plugins"].append("ContinuousCorner")
             controller["ContinuousCorner"] = dict(
-                controller["RoundedWaypoint"], use_rotate_to_heading=False, desired_linear_vel=.16,
-                lookahead_dist=.25,
+                controller["RoundedWaypoint"], use_rotate_to_heading=False,
+                desired_linear_vel=MAX_FORWARD_SPEED, lookahead_dist=.40,
+                use_regulated_linear_velocity_scaling=True,
+                regulated_linear_scaling_min_radius=1.2,
+                regulated_linear_scaling_min_speed=.12,
+            )
+            controller["controller_plugins"].append("M20RvizTrack")
+            controller["M20RvizTrack"] = dict(
+                controller["RoundedWaypoint"], desired_linear_vel=.55, lookahead_dist=.55,
+                use_regulated_linear_velocity_scaling=True,
+                regulated_linear_scaling_min_radius=.9,
+                regulated_linear_scaling_min_speed=.12,
+                max_angular_accel=.75, rotate_to_heading_angular_vel=.28,
+                rotate_to_heading_min_angle=.70,
             )
     controller["goal_checker_plugins"].append("door_goal_checker")
     controller["door_goal_checker"] = {
@@ -251,6 +263,8 @@ def materialize(hardware=None):
     bt.write(build / "navigate_with_heading.xml", encoding="utf-8")
     position_tree = build / "navigate_to_position.xml"
     follow_path.set("goal_checker_id", "position_goal_checker")
+    if m20_simulation:
+        follow_path.set("controller_id", "M20RvizTrack")
     bt.write(position_tree, encoding="utf-8")
     config["bt_navigator"]["ros__parameters"]["default_nav_to_pose_bt_xml"] = position_tree.as_posix()
     nav_path.write_text(yaml.safe_dump(config), encoding="utf8")

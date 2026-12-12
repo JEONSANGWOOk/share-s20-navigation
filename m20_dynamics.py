@@ -81,7 +81,9 @@ class M20Dynamics:
         self.stance_angle = 0.
         self.rolling_yaw = 0.
         self.rolling_speed = 0.
+        self.forward_feedback = 0.
         self.leg_turn = 0.
+        self.pivot_time = 0.
         self.support_height = np.zeros(4)
         self.balance_stopped = False
         self.seat_fraction = 0.
@@ -116,7 +118,7 @@ class M20Dynamics:
         return float(x), float(y), yaw, float(velocity), float(yaw_rate)
 
     def advance(self, dt, linear, angular, *, mode="rolling", narrow=False, compact=False,
-                seated=False, turn_assist=False, balance_control=True):
+                seated=False, turn_assist=False, precision_pivot=False, balance_control=True):
         if self.balance_stopped:
             return
         self.model.opt.solver = (
@@ -128,7 +130,7 @@ class M20Dynamics:
                 linear *= max(.5, .32 / abs(angular))
             limit = (.16 if abs(linear) > .03 else .4) if narrow else .32
             if turn_assist and abs(linear) <= .03:
-                limit = min(limit, .23)
+                limit = .42 if precision_pivot and not narrow else min(limit, .23)
             angular = float(np.clip(angular, -limit, limit))
             if turn_assist:
                 turn_fraction = float(np.clip((abs(angular) - .08) / .24, 0., 1.))
@@ -159,14 +161,21 @@ class M20Dynamics:
             angular = self.rolling_yaw
         else:
             self.rolling_yaw = 0.
+        rolling_fast = float(np.clip((abs(linear) - .25) / .45, 0., 1.))
         if turn_assist and mode == "rolling":
             turn = math.copysign(float(np.clip((abs(angular) - .07) / .23, 0., 1.)), angular)
+            # At road speed, steer with the wheels and keep the stance level.
+            turn *= 1. - rolling_fast
+            if precision_pivot:
+                turn *= .15
             self.leg_turn += float(np.clip(turn - self.leg_turn, -3. * dt, 3. * dt))
         else:
             self.leg_turn = 0.
         previous_pose = self.data.qpos.copy()
         self.remaining += dt
         while self.remaining >= self.model.opt.timestep:
+            stepping_pivot = precision_pivot and mode == "rolling" and abs(angular) > .08 and abs(linear) < .03
+            self.pivot_time = self.pivot_time + self.model.opt.timestep if stepping_pivot else 0.
             self.seat_fraction += float(np.clip(float(seated) - self.seat_fraction, -.0025, .0025))
             standing = abs(linear) < .005 and abs(angular) < .005
             if mode == "adaptive" and self.control_tick % 4 == 0:
@@ -180,7 +189,8 @@ class M20Dynamics:
                 self.target = NEUTRAL + self.action * ACTION_SCALE
             torque = np.empty(16)
             leg_target = NEUTRAL[:12].copy()
-            stance_target = .035 if compact and mode == "rolling" else 0.
+            # Preserve a compact wheel stance as acceleration loads the suspension.
+            stance_target = .035 + .015 * rolling_fast if compact and mode == "rolling" else 0.
             self.stance_angle += float(np.clip(stance_target - self.stance_angle, -.001, .001))
             leg_target[::3] = self.stance_angle * np.array([1., -1., 1., -1.])
             if self.seat_fraction:
@@ -190,17 +200,27 @@ class M20Dynamics:
             elif not standing:
                 # Shift suspension compression slightly across the turn without commanding a step.
                 lean = float(np.clip(linear * angular * .10, -.025, .025))
+                lean *= 1. - rolling_fast
                 if not narrow and abs(linear) > .03:
-                    twist = .08 * angular
+                    twist = .08 * angular * (1. - rolling_fast)
                     leg_target[::3] += [twist, twist, -twist, -twist]
                 leg_target[[1, 4, 7, 10]] += [-lean, lean, lean, -lean]
                 leg_target[[2, 5, 8, 11]] += [2*lean, -2*lean, -2*lean, 2*lean]
             if not self.seat_fraction and self.leg_turn:
                 leg_target += self.leg_turn * self.turn_joint_offsets
+            if stepping_pivot and not self.seat_fraction:
+                # Unload one wheel at a time, keeping three supports on the ground.
+                phase = self.pivot_time / .34
+                leg = (0, 3, 1, 2)[int(phase) % 4]
+                lift = .022 * math.sin(math.pi * (phase % 1.)) ** 2
+                leg_target[3 * leg:3 * leg + 3] += lift * self.support_height_joints[leg]
             if balance_control and mode == "rolling" and not seated and not self.seat_fraction:
                 up = self.data.xmat[self.base, 6:8]
                 roll_rate, pitch_rate = self.data.qvel[3:5]
-                tilt = .20 * up + .035 * np.array([-pitch_rate, roll_rate])
+                tilt = .20 * up + np.array([
+                    -(.055 + .030 * rolling_fast) * pitch_rate,
+                    (.035 + .025 * rolling_fast) * roll_rate,
+                ])
                 # Flex the high side and extend the low side against the ground.
                 target_height = np.clip(self.support_xy @ tilt, -.012, .012)
                 change = .10 * self.model.opt.timestep
@@ -210,9 +230,16 @@ class M20Dynamics:
                 self.support_height.fill(0.)
             torque[:12] = 80. * (leg_target - self.data.qpos[self.q[:12]]) - 2. * self.data.qvel[self.v[:12]]
             if standing:
+                self.forward_feedback = 0.
                 torque[12:] = -1.5 * self.data.qvel[self.v[12:]]
             else:
                 _, _, _, forward, yaw_rate = self.state()
+                if mode == "rolling" and balance_control and abs(linear) > .03:
+                    gain = -math.expm1(-self.model.opt.timestep / .06)
+                    self.forward_feedback += gain * (forward - self.forward_feedback)
+                    forward = self.forward_feedback
+                else:
+                    self.forward_feedback = forward
                 rotation = self.data.xmat[self.base].reshape(3, 3)
                 wheels_y = (self.data.xpos[self.wheels] - self.data.xpos[self.base]) @ rotation[:, 1]
                 travel = linear + .6 * (linear - forward)
@@ -267,6 +294,7 @@ class M20Dynamics:
 
     def reject_step(self, previous):
         self.rolling_speed = 0.
+        self.forward_feedback = 0.
         self.data.qpos[:] = previous
         self.data.qvel.fill(0.)
         self.data.qacc_warmstart.fill(0.)

@@ -114,12 +114,41 @@ Visualization Manager:
         Reliability Policy: Reliable
         Durability Policy: Transient Local
       Value: true
+    - Class: rviz_default_plugins/Path
+      Name: M20 tape line
+      Enabled: true
+      Color: 235; 238; 243
+      Alpha: 1
+      Line Style: Billboards
+      Line Width: 0.075
+      Buffer Length: 1
+      Topic:
+        Value: /s20/line_tape
+        Reliability Policy: Reliable
+        Durability Policy: Transient Local
+      Value: true
     - Class: rviz_default_plugins/MarkerArray
       Name: M20 charging dock
       Enabled: true
       Topic:
         Value: /s20/charging_dock
         Reliability Policy: Reliable
+        Durability Policy: Volatile
+      Value: true
+    - Class: rviz_default_plugins/Image
+      Name: M20 front camera
+      Enabled: true
+      Topic:
+        Value: /s20/m20/camera/front/image_raw
+        Reliability Policy: Best Effort
+        Durability Policy: Volatile
+      Value: true
+    - Class: rviz_default_plugins/Image
+      Name: M20 rear camera
+      Enabled: true
+      Topic:
+        Value: /s20/m20/camera/rear/image_raw
+        Reliability Policy: Best Effort
         Durability Policy: Volatile
       Value: true
     - Class: rviz_default_plugins/Map
@@ -225,5 +254,8 @@ Visualization Manager:
         Pitch: 0.8
         Yaw: 0.8
 Window Geometry:
-  Width: 1100
-  Height: 800
+  Width: 1280
+  Height: 860
+  Hide Left Dock: false
+  Hide Right Dock: false
+  QMainWindow State: "000000ff00000000fd0000000200000000000001270000035cfc0200000005fb000000100044006900730070006c0061007900730100000000000001ab0000001600fffffffb0000000a0056006900650077007301000001af0000005e0000001600fffffffb0000001e0054006f006f006c002000500072006f007000650072007400690065007301000002110000002f0000001600fffffffb0000001200530065006c0065006300740069006f006e01000002440000002f0000001600fffffffb00000018004e0061007600690067006100740069006f006e002000320100000277000000e50000001600ffffff00000001000001400000035cfc0200000002fb00000020004d00320030002000660072006f006e0074002000630061006d0065007200610100000000000001ac0000001600fffffffb0000001e004d0032003000200072006500610072002000630061006d00650072006101000001b0000001ac0000001600ffffff000002910000035c00000004000000040000000800000008fc00000000"

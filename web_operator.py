@@ -16,6 +16,7 @@ PORT = 8765
 SIM_PORT = 8766
 OEM_PORT = 8767
 ROOT = Path(__file__).parent
+CAMERA_PATHS = {f"/camera/{name}": name for name in ("front", "rear")}
 
 
 def local_request(method, path, body=None, headers=None, *, port=SIM_PORT, response_headers=None):
@@ -37,6 +38,7 @@ class WebOperator:
         self.commands = Queue(maxsize=32)
         self.state = b"{}"
         self.frame = self.map = None
+        self.camera_frames = {}
         self.last_frame_request = self.last_map_request = 0.
         token = secrets.token_urlsafe(24)
         panel = self
@@ -67,14 +69,20 @@ class WebOperator:
                     self.reply(page, "text/html; charset=utf-8")
                 elif path == "/offline-preview.js":
                     self.reply((ROOT / "offline_preview.js").read_bytes(), "text/javascript; charset=utf-8")
+                elif path.endswith("/view") and path[:-5] in CAMERA_PATHS:
+                    direction = CAMERA_PATHS[path[:-5]]
+                    title = "전면 카메라" if direction == "front" else "후면 카메라"
+                    template = (ROOT / "camera_popup.html").read_text(encoding="utf-8")
+                    page = template.replace("__CAMERA_TITLE__", title).replace("__CAMERA_PATH__", path[:-5])
+                    self.reply(page.encode("utf-8"), "text/html; charset=utf-8")
                 elif standalone and path == "/preview.bin" and static_cloud.is_file():
                     self.reply(static_cloud.read_bytes(), "application/octet-stream")
                 elif standalone and path == "/oem":
                     status, data, content_type = local_request("GET", "/state", port=OEM_PORT)
                     self.reply(data if status == 200 else b"{}", content_type)
-                elif standalone and path in {"/state", "/frame", "/map"}:
+                elif standalone and (path in {"/state", "/frame", "/map"} or path in CAMERA_PATHS):
                     response_headers = {}
-                    frame_tag = self.headers.get("If-None-Match") if path == "/frame" else None
+                    frame_tag = self.headers.get("If-None-Match")
                     status, data, content_type = local_request(
                         "GET", path, headers={"If-None-Match": frame_tag} if frame_tag else None,
                         port=SIM_PORT, response_headers=response_headers,
@@ -87,18 +95,21 @@ class WebOperator:
                     self.reply(data, content_type, status, response_headers)
                 elif path == "/state":
                     self.reply(panel.state)
-                elif path == "/frame":
-                    panel.last_frame_request = time.monotonic()
-                    frame = panel.frame
+                elif path == "/frame" or path in CAMERA_PATHS:
+                    if path == "/frame":
+                        panel.last_frame_request = time.monotonic()
+                        frame, content_type = panel.frame, "image/jpeg"
+                    else:
+                        frame, content_type = panel.camera_frames.get(CAMERA_PATHS[path]), "image/png"
                     if frame is None:
-                        self.reply(b"", "image/jpeg", 503)
+                        self.reply(b"", content_type, 503)
                     else:
                         sequence, image = frame
                         tag = f'"{sequence}"'
                         if self.headers.get("If-None-Match") == tag:
-                            self.reply(b"", "image/jpeg", 304, {"ETag": tag})
+                            self.reply(b"", content_type, 304, {"ETag": tag})
                         else:
-                            self.reply(image, "image/jpeg", 200, {"ETag": tag})
+                            self.reply(image, content_type, 200, {"ETag": tag})
                 elif path == "/map":
                     panel.last_map_request = time.monotonic()
                     image = panel.map
